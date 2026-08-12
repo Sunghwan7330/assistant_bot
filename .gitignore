@@ -1,0 +1,6 @@
+venv
+.env
+assistant.db
+__pycache__/
+*.pyc
+chroma_db/*
