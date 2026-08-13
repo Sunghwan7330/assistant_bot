@@ -13,6 +13,10 @@ GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.6-flash")
 OBSIDIAN_VAULT_PATH = os.getenv("OBSIDIAN_VAULT_PATH", "/home/chak1212/obsidian_vault")
 DB_PATH = os.getenv("DB_PATH", "assistant.db")
 CHROMA_DB_DIR = os.getenv("CHROMA_DB_DIR", "chroma_db")
+LOG_DIR = os.getenv("LOG_DIR", "logs")
+NOTIFY_ERRORS_TO_TELEGRAM = os.getenv("NOTIFY_ERRORS_TO_TELEGRAM", "false").lower() == "true"
+
+PROMPTS_DIR = Path(__file__).parent / "prompts"
 
 # Proactive Check-in schedule times (Cron format: hour, minute)
 CHECKIN_SCHEDULES = [
@@ -22,8 +26,20 @@ CHECKIN_SCHEDULES = [
     {"name": "night_checkin", "hour": 22, "minute": 30, "topic": "하루 마무리 체크"},
 ]
 
-# Ensure Obsidian Vault directory exists
 def ensure_directories():
     os.makedirs(OBSIDIAN_VAULT_PATH, exist_ok=True)
     os.makedirs(os.path.join(OBSIDIAN_VAULT_PATH, "Daily Notes"), exist_ok=True)
+    os.makedirs(os.path.join(OBSIDIAN_VAULT_PATH, "raw"), exist_ok=True)
     os.makedirs(CHROMA_DB_DIR, exist_ok=True)
+    os.makedirs(LOG_DIR, exist_ok=True)
+    os.makedirs(PROMPTS_DIR, exist_ok=True)
+
+def get_prompt(prompt_name: str) -> str:
+    """
+    Reads prompt text from prompts/<prompt_name>.md
+    """
+    filepath = PROMPTS_DIR / f"{prompt_name}.md"
+    if not filepath.exists():
+        return ""
+    with open(filepath, "r", encoding="utf-8") as f:
+        return f.read()
