@@ -50,7 +50,7 @@ def init_db():
 def save_chat_message(sender: str, message_text: str) -> None:
     conn = get_db_connection()
     cursor = conn.cursor()
-    now_str = datetime.now().isoformat()
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     cursor.execute(
         "INSERT INTO chat_logs (timestamp, sender, message_text) VALUES (?, ?, ?)",
         (now_str, sender, message_text)
@@ -86,7 +86,7 @@ def get_today_chat_logs(date_str: str) -> List[Dict[str, Any]]:
 def save_today_fact(date_str: str, fact_text: str) -> None:
     conn = get_db_connection()
     cursor = conn.cursor()
-    now_str = datetime.now().isoformat()
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     cursor.execute(
         "INSERT INTO today_facts (date_str, timestamp, fact_text) VALUES (?, ?, ?)",
         (date_str, now_str, fact_text)
@@ -106,25 +106,28 @@ def get_today_facts(date_str: str) -> List[str]:
     return [row["fact_text"] for row in rows]
 
 # Reminder Functions
-def add_reminder(target_time_iso: str, content: str) -> int:
+def add_reminder(target_time_str: str, content: str) -> int:
     conn = get_db_connection()
     cursor = conn.cursor()
-    now_str = datetime.now().isoformat()
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    # Clean target_time string format
+    clean_target = target_time_str.replace("T", " ")
     cursor.execute(
         "INSERT INTO reminders (created_at, target_time, content, is_sent) VALUES (?, ?, ?, 0)",
-        (now_str, target_time_iso, content)
+        (now_str, clean_target, content)
     )
     reminder_id = cursor.lastrowid
     conn.commit()
     conn.close()
     return reminder_id
 
-def get_due_reminders(current_time_iso: str) -> List[Dict[str, Any]]:
+def get_due_reminders(current_time_str: str) -> List[Dict[str, Any]]:
     conn = get_db_connection()
     cursor = conn.cursor()
+    clean_now = current_time_str.replace("T", " ")
     cursor.execute(
         "SELECT id, created_at, target_time, content FROM reminders WHERE target_time <= ? AND is_sent = 0",
-        (current_time_iso,)
+        (clean_now,)
     )
     rows = cursor.fetchall()
     conn.close()

@@ -19,8 +19,9 @@ from database import (
     get_today_chat_logs
 )
 from llm_engine import process_user_message, generate_daily_note_markdown
-from obsidian_writer import save_daily_note
+from obsidian_writer import save_daily_note, save_raw_chat_log
 from scheduler import init_scheduler, set_target_chat_id
+from logger import logger, notify_error
 
 async def is_user_allowed(update: Update) -> bool:
     if not ALLOWED_TELEGRAM_USER_ID:
@@ -29,108 +30,142 @@ async def is_user_allowed(update: Update) -> bool:
     return user_id == str(ALLOWED_TELEGRAM_USER_ID)
 
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not await is_user_allowed(update):
-        return
+    try:
+        if not await is_user_allowed(update):
+            return
+            
+        chat_id = update.effective_chat.id
+        set_target_chat_id(chat_id)
         
-    chat_id = update.effective_chat.id
-    set_target_chat_id(chat_id)
-    
-    welcome_text = (
-        "안녕하세요! 당신의 일상을 함께하고 기록하는 **능동형 개인 비서 봇**입니다. 😊\n\n"
-        "• 평소처럼 편하게 대화하시면 됩니다.\n"
-        "• 정해진 시각에 필요한 정보를 먼저 물어보기도 합니다.\n"
-        "• 매일 자정, 수집된 일과가 **옵시디언 일기**로 자동 기록됩니다.\n\n"
-        "명령어 목록:\n"
-        "/summary - 오늘 현재까지 수집된 일과 요약 보기\n"
-        "/make_daily_note - 지금 즉시 오늘 일기 옵시디언 생성\n"
-        "/help - 도움말"
-    )
-    await update.message.reply_text(welcome_text, parse_mode="Markdown")
+        welcome_text = (
+            "안녕하세요! 당신의 일상을 함께하고 기록하는 **능동형 개인 비서 봇**입니다. 😊\n\n"
+            "• 평소처럼 편하게 대화하시면 됩니다.\n"
+            "• 매일 자정, 수집된 일과가 **옵시디언 일기**로 자동 기록되어 텔레그램으로 전달됩니다.\n"
+            "• 과거 일정(\"어제 XX 만남\", \"8월 10일에 제주도 갔다옴\")을 말씀하시면 과거 일기도 업데이트됩니다.\n\n"
+            "명령어 목록:\n"
+            "/summary - 오늘 현재까지 수집된 일과 요약 보기\n"
+            "/make_daily_note - 지금 즉시 오늘 일기 옵시디언 생성 및 전송\n"
+            "/help - 도움말"
+        )
+        await update.message.reply_text(welcome_text, parse_mode="Markdown")
+    except Exception as e:
+        await notify_error(context.application, update.effective_chat.id, f"Start command error: {e}")
 
 async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not await is_user_allowed(update):
-        return
-    help_text = (
-        "💡 **비서 봇 사용 가이드**\n\n"
-        "1. **일상 대화 및 질문**: 출근, 점심 메뉴, 저녁 일정 등 편하게 말씀해 주세요.\n"
-        "2. **능동 질문**: 봇이 필요한 정보가 있을 때 먼저 메시지를 보냅니다.\n"
-        "3. **과거 검색(RAG)**: \"지난번에 간 식당 어디였지?\" 하고 물어보시면 옵시디언 일기를 검색해 답해드립니다.\n"
-        "4. **알림 설정**: \"내일 3시에 미팅 알림해줘\" 라고 말해보세요."
-    )
-    await update.message.reply_text(help_text, parse_mode="Markdown")
+    try:
+        if not await is_user_allowed(update):
+            return
+        help_text = (
+            "💡 **비서 봇 사용 가이드**\n\n"
+            "1. **일상 대화**: 출근, 식사, 약속, 기분 등을 자유롭게 공유해 주세요.\n"
+            "2. **과거 소급 일기**: \"어제 OO 만났어\" 라고 말하면 과거 날짜의 일기도 자동 업데이트됩니다.\n"
+            "3. **과거 검색(RAG)**: \"지난번에 간 식당 어디였지?\" 하고 물어보시면 과거 일기를 검색해 드립니다.\n"
+            "4. **스마트 알림**: \"내일 3시에 미팅 알림해줘\" 라고 말해보세요."
+        )
+        await update.message.reply_text(help_text, parse_mode="Markdown")
+    except Exception as e:
+        await notify_error(context.application, update.effective_chat.id, f"Help command error: {e}")
 
 async def summary_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not await is_user_allowed(update):
-        return
+    try:
+        if not await is_user_allowed(update):
+            return
+            
+        date_str = datetime.now().strftime("%Y-%m-%d")
+        facts = get_today_facts(date_str)
         
-    date_str = datetime.now().strftime("%Y-%m-%d")
-    facts = get_today_facts(date_str)
-    
-    if not facts:
-        await update.message.reply_text(f"📝 **[{date_str}]** 아직 오늘 수집된 일과 정보가 없습니다.")
-        return
-        
-    summary_text = f"📝 **[{date_str}] 오늘 수집된 일과 정보**:\n\n"
-    summary_text += "\n".join([f"• {f}" for f in facts])
-    await update.message.reply_text(summary_text, parse_mode="Markdown")
+        if not facts:
+            await update.message.reply_text(f"📝 **[{date_str}]** 아직 오늘 수집된 일과 정보가 없습니다.")
+            return
+            
+        summary_text = f"📝 **[{date_str}] 오늘 수집된 일과 정보**:\n\n"
+        summary_text += "\n".join([f"• {f}" for f in facts])
+        await update.message.reply_text(summary_text, parse_mode="Markdown")
+    except Exception as e:
+        await notify_error(context.application, update.effective_chat.id, f"Summary command error: {e}")
 
 async def make_daily_note_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not await is_user_allowed(update):
-        return
+    try:
+        if not await is_user_allowed(update):
+            return
+            
+        date_str = datetime.now().strftime("%Y-%m-%d")
+        today_facts = get_today_facts(date_str)
+        chat_logs = get_today_chat_logs(date_str)
         
-    date_str = datetime.now().strftime("%Y-%m-%d")
-    today_facts = get_today_facts(date_str)
-    chat_logs = get_today_chat_logs(date_str)
-    
-    await update.message.reply_text("✍️ 오늘 일기를 옵시디언 문서로 작성 중입니다...")
-    
-    markdown_content = generate_daily_note_markdown(date_str, today_facts, chat_logs)
-    file_path = save_daily_note(date_str, markdown_content)
-    
-    await update.message.reply_text(
-        f"✅ **일기 작성 완료!**\n저장 경로: `{file_path}`",
-        parse_mode="Markdown"
-    )
+        await update.message.reply_text("✍️ 오늘 일기를 옵시디언 문서로 합성 중입니다...")
+        
+        markdown_content = generate_daily_note_markdown(date_str, today_facts, chat_logs)
+        file_path = save_daily_note(date_str, markdown_content)
+        
+        reply_msg = f"✅ **일기 작성 완결 및 옵시디언 저장 완료!**\n저장 경로: `{file_path}`\n\n---\n{markdown_content}"
+        if len(reply_msg) > 4000:
+            await update.message.reply_text(f"✅ **일기 작성 완료!** (`{file_path}`)", parse_mode="Markdown")
+            await update.message.reply_text(markdown_content[:3900] + "...")
+        else:
+            await update.message.reply_text(reply_msg, parse_mode="Markdown")
+    except Exception as e:
+        await notify_error(context.application, update.effective_chat.id, f"Make daily note error: {e}")
 
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not await is_user_allowed(update):
-        return
+    try:
+        if not await is_user_allowed(update):
+            return
+            
+        user_text = update.message.text
+        chat_id = update.effective_chat.id
+        set_target_chat_id(chat_id)
         
-    user_text = update.message.text
-    chat_id = update.effective_chat.id
-    set_target_chat_id(chat_id)
-    
-    # 1. Save user chat message
-    save_chat_message("user", user_text)
-    
-    # 2. Prepare context for LLM
-    date_str = datetime.now().strftime("%Y-%m-%d")
-    today_facts = get_today_facts(date_str)
-    recent_history = get_recent_chat_logs(limit=12)
-    
-    # 3. LLM Process
-    result = process_user_message(user_text, recent_history, today_facts, date_str)
-    bot_response = result.get("response_text", "무슨 말씀이신지 잘 이해하지 못했습니다.")
-    extracted_facts = result.get("extracted_facts", [])
-    reminder_intent = result.get("reminder_intent")
-    
-    # 4. Save extracted facts
-    for fact in extracted_facts:
-        if fact and fact not in today_facts:
-            save_today_fact(date_str, fact)
-            print(f"[Fact Extracted]: {fact}")
-            
-    # 5. Handle Reminder intent if present
-    if reminder_intent and isinstance(reminder_intent, dict):
-        t_time = reminder_intent.get("target_time")
-        c_text = reminder_intent.get("content")
-        if t_time and c_text:
-            add_reminder(t_time, c_text)
-            bot_response += f"\n\n⏰ `{t_time}`에 '{c_text}' 알림이 설정되었습니다."
-            
-    # 6. Save bot message & reply to Telegram
-    save_chat_message("bot", bot_response)
-    await update.message.reply_text(bot_response, parse_mode="Markdown")
+        today_date_str = datetime.now().strftime("%Y-%m-%d")
+        
+        # 1. Save raw chat message to Obsidian raw/ directory and DB
+        save_chat_message("user", user_text)
+        save_raw_chat_log(today_date_str, "user", user_text)
+        
+        # 2. Prepare context for LLM
+        today_facts = get_today_facts(today_date_str)
+        recent_history = get_recent_chat_logs(limit=12)
+        
+        # 3. LLM Process
+        result = process_user_message(user_text, recent_history, today_facts, today_date_str)
+        bot_response = result.get("response_text", "감사합니다. 기록해 드릴게요!")
+        target_date = result.get("target_date", today_date_str)
+        extracted_facts = result.get("extracted_facts", [])
+        reminder_intent = result.get("reminder_intent")
+        
+        # 4. Save extracted facts to target_date
+        past_note_updated = False
+        target_facts = get_today_facts(target_date) if target_date != today_date_str else today_facts
+        
+        for fact in extracted_facts:
+            if fact and fact not in target_facts:
+                save_today_fact(target_date, fact)
+                logger.info(f"[Fact Extracted for {target_date}]: {fact}")
+                if target_date != today_date_str:
+                    past_note_updated = True
+                    
+        # Retroactive update for past date daily note if user mentioned past events
+        if past_note_updated:
+            updated_facts = get_today_facts(target_date)
+            past_chat_logs = get_today_chat_logs(target_date)
+            past_md = generate_daily_note_markdown(target_date, updated_facts, past_chat_logs)
+            save_daily_note(target_date, past_md)
+            bot_response += f"\n\n📅 **[{target_date} 과거 일기 업데이트]** 수집된 내용이 해당 날짜 일기에 소급 반영되었습니다."
+
+        # 5. Handle Reminder intent if present
+        if reminder_intent and isinstance(reminder_intent, dict):
+            t_time = reminder_intent.get("target_time")
+            c_text = reminder_intent.get("content")
+            if t_time and c_text:
+                add_reminder(t_time, c_text)
+                bot_response += f"\n\n⏰ `{t_time}`에 '{c_text}' 알림이 예약되었습니다."
+                
+        # 6. Save bot message & reply to Telegram
+        save_chat_message("bot", bot_response)
+        save_raw_chat_log(today_date_str, "bot", bot_response)
+        await update.message.reply_text(bot_response, parse_mode="Markdown")
+    except Exception as e:
+        await notify_error(context.application, update.effective_chat.id, f"Handle message error: {e}")
 
 async def post_init(app: Application):
     init_scheduler(app)

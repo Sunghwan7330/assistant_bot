@@ -13,7 +13,8 @@ from database import (
     mark_reminder_sent
 )
 from llm_engine import evaluate_proactive_checkin, generate_daily_note_markdown
-from obsidian_writer import save_daily_note
+from obsidian_writer import save_daily_note, save_raw_chat_log
+from logger import logger, notify_error
 
 scheduler = AsyncIOScheduler()
 telegram_app: Application = None
@@ -57,7 +58,7 @@ def init_scheduler(app: Application):
     )
     
     scheduler.start()
-    print("[Scheduler]: APScheduler initialized successfully.")
+    logger.info("[Scheduler]: APScheduler initialized successfully.")
 
 def set_target_chat_id(chat_id: int):
     global target_chat_id
@@ -65,50 +66,77 @@ def set_target_chat_id(chat_id: int):
 
 async def run_proactive_checkin_job(topic: str):
     if not telegram_app or not target_chat_id:
-        print(f"[Scheduler]: Target chat_id not set yet. Skipping checkin: {topic}")
+        logger.info(f"[Scheduler]: Target chat_id not set yet. Skipping checkin: {topic}")
         return
         
-    date_str = datetime.now().strftime("%Y-%m-%d")
-    today_facts = get_today_facts(date_str)
-    recent_logs = get_recent_chat_logs(limit=10)
-    
-    res = evaluate_proactive_checkin(topic, today_facts, recent_logs)
-    if res.get("should_send") and res.get("message_to_send"):
-        msg = res["message_to_send"]
-        save_chat_message("bot", msg)
-        await telegram_app.bot.send_message(chat_id=target_chat_id, text=msg)
-        print(f"[Scheduler Proactive Sent]: {msg}")
+    try:
+        date_str = datetime.now().strftime("%Y-%m-%d")
+        today_facts = get_today_facts(date_str)
+        recent_logs = get_recent_chat_logs(limit=10)
+        
+        res = evaluate_proactive_checkin(topic, today_facts, recent_logs)
+        if res.get("should_send") and res.get("message_to_send"):
+            msg = res["message_to_send"]
+            save_chat_message("bot", msg)
+            save_raw_chat_log(date_str, "bot", msg)
+            await telegram_app.bot.send_message(chat_id=target_chat_id, text=msg)
+            logger.info(f"[Scheduler Proactive Sent]: {msg}")
+    except Exception as e:
+        await notify_error(telegram_app, target_chat_id, f"Proactive Checkin Job Error: {e}")
 
 async def run_midnight_daily_note_job():
-    # Yesterday's date
-    yesterday = datetime.now() - timedelta(days=1)
-    date_str = yesterday.strftime("%Y-%m-%d")
-    
-    today_facts = get_today_facts(date_str)
-    chat_logs = get_today_chat_logs(date_str)
-    
-    if not today_facts and not chat_logs:
-        print(f"[Midnight Job]: No facts or logs for {date_str}. Skipping.")
-        return
+    try:
+        # Yesterday's date
+        yesterday = datetime.now() - timedelta(days=1)
+        date_str = yesterday.strftime("%Y-%m-%d")
         
-    markdown_content = generate_daily_note_markdown(date_str, today_facts, chat_logs)
-    file_path = save_daily_note(date_str, markdown_content)
-    print(f"[Midnight Job]: Daily Note generated and saved to {file_path}")
-    
-    if telegram_app and target_chat_id:
-        await telegram_app.bot.send_message(
-            chat_id=target_chat_id,
-            text=f"📜 **[{date_str} 일과 마감]** 오늘 하루 일기가 옵시디언에 기록되었습니다!"
-        )
+        today_facts = get_today_facts(date_str)
+        chat_logs = get_today_chat_logs(date_str)
+        
+        if not today_facts and not chat_logs:
+            logger.info(f"[Midnight Job]: No facts or logs for {date_str}. Skipping.")
+            return
+            
+        markdown_content = generate_daily_note_markdown(date_str, today_facts, chat_logs)
+        file_path = save_daily_note(date_str, markdown_content)
+        logger.info(f"[Midnight Job]: Daily Note generated and saved to {file_path}")
+        
+        if telegram_app and target_chat_id:
+            # Send note directly to Telegram
+            header = f"📜 **[{date_str} 옵시디언 일기 완결본]**\n\n"
+            full_msg = header + markdown_content
+            # Split message if exceeds telegram max length (4096)
+            if len(full_msg) > 4000:
+                await telegram_app.bot.send_message(
+                    chat_id=target_chat_id,
+                    text=f"📜 **[{date_str} 일과 마감]** 옵시디언 일기가 저장되었습니다!\n\n`{file_path}`"
+                )
+                await telegram_app.bot.send_message(
+                    chat_id=target_chat_id,
+                    text=markdown_content[:3900] + "..."
+                )
+            else:
+                await telegram_app.bot.send_message(
+                    chat_id=target_chat_id,
+                    text=full_msg
+                )
+    except Exception as e:
+        await notify_error(telegram_app, target_chat_id, f"Midnight Daily Note Job Error: {e}")
 
 async def check_pending_reminders_job():
     if not telegram_app or not target_chat_id:
         return
         
-    now_iso = datetime.now().isoformat()
-    due_list = get_due_reminders(now_iso)
-    for rem in due_list:
-        msg = f"⏰ **[알림]** {rem['content']}"
-        save_chat_message("bot", msg)
-        await telegram_app.bot.send_message(chat_id=target_chat_id, text=msg)
-        mark_reminder_sent(rem["id"])
+    try:
+        now_iso = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        due_list = get_due_reminders(now_iso)
+        for rem in due_list:
+            msg = f"⏰ **[알림]** {rem['content']}"
+            date_str = datetime.now().strftime("%Y-%m-%d")
+            save_chat_message("bot", msg)
+            save_raw_chat_log(date_str, "bot", msg)
+            await telegram_app.bot.send_message(chat_id=target_chat_id, text=msg)
+            mark_reminder_sent(rem["id"])
+            logger.info(f"[Reminder Sent]: {rem['content']}")
+    except Exception as e:
+        logger.error(f"[Check Reminders Error]: {e}")
