@@ -5,7 +5,6 @@ from google import genai
 from google.genai import types
 
 from config import GEMINI_API_KEY, GEMINI_MODEL, get_prompt
-from obsidian_writer import search_rag_memories
 from logger import logger
 
 client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
@@ -40,23 +39,13 @@ def process_user_message(
             "response_text": "GEMINI_API_KEY가 설정되지 않았습니다. .env 파일을 확인해 주세요.",
             "target_date": date_str,
             "extracted_facts": [],
-            "reminder_intent": None,
-            "rag_used": False
+            "reminder_intent": None
         }
 
     # Load prompt templates
     persona = get_prompt("persona")
     user_profile = get_prompt("user_profile")
     template = get_prompt("process_message")
-
-    # Check for RAG search
-    rag_context = ""
-    rag_used = False
-    if any(keyword in user_text for keyword in ["언제", "지난", "저번", "기억", "식당", "누구", "했었지"]):
-        memories = search_rag_memories(user_text, n_results=2)
-        if memories:
-            rag_used = True
-            rag_context = "\n[과거 옵시디언 메모리 검색 결과]:\n" + "\n".join([f"- {m['date']}: {m['content'][:300]}" for m in memories])
 
     facts_summary = "\n".join([f"- {f}" for f in today_facts]) if today_facts else "없음"
     recent_history_str = "\n".join([f"{h['sender']}: {h['message_text']}" for h in chat_history[-6:]])
@@ -73,8 +62,7 @@ def process_user_message(
         weekday=weekday_str,
         facts_summary=facts_summary,
         recent_history=recent_history_str,
-        user_text=user_text,
-        rag_context=rag_context
+        user_text=user_text
     )
 
     try:
@@ -87,7 +75,6 @@ def process_user_message(
             )
         )
         res_json = json.loads(clean_json_text(response.text))
-        res_json["rag_used"] = rag_used
         if "target_date" not in res_json or not res_json["target_date"]:
             res_json["target_date"] = date_str
         return res_json
@@ -97,8 +84,7 @@ def process_user_message(
             "response_text": "죄송합니다, 대화 처리 중 오류가 발생했습니다.",
             "target_date": date_str,
             "extracted_facts": [],
-            "reminder_intent": None,
-            "rag_used": False
+            "reminder_intent": None
         }
 
 def evaluate_proactive_checkin(

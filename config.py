@@ -12,7 +12,6 @@ GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.6-flash")
 OBSIDIAN_VAULT_PATH = os.getenv("OBSIDIAN_VAULT_PATH", "/home/chak1212/obsidian_vault")
 DB_PATH = os.getenv("DB_PATH", "assistant.db")
-CHROMA_DB_DIR = os.getenv("CHROMA_DB_DIR", "chroma_db")
 LOG_DIR = os.getenv("LOG_DIR", "logs")
 NOTIFY_ERRORS_TO_TELEGRAM = os.getenv("NOTIFY_ERRORS_TO_TELEGRAM", "false").lower() == "true"
 
@@ -30,7 +29,6 @@ def ensure_directories():
     os.makedirs(OBSIDIAN_VAULT_PATH, exist_ok=True)
     os.makedirs(os.path.join(OBSIDIAN_VAULT_PATH, "Daily Notes"), exist_ok=True)
     os.makedirs(os.path.join(OBSIDIAN_VAULT_PATH, "raw"), exist_ok=True)
-    os.makedirs(CHROMA_DB_DIR, exist_ok=True)
     os.makedirs(LOG_DIR, exist_ok=True)
     os.makedirs(PROMPTS_DIR, exist_ok=True)
 
