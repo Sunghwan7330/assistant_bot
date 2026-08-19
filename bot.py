@@ -1,5 +1,6 @@
 from datetime import datetime
 from telegram import Update
+from telegram.error import NetworkError, TimedOut
 from telegram.ext import (
     Application,
     CommandHandler,
@@ -20,7 +21,7 @@ from database import (
 )
 from llm_engine import process_user_message, generate_daily_note_markdown
 from obsidian_writer import save_daily_note, save_raw_chat_log
-from scheduler import init_scheduler, set_target_chat_id
+from scheduler import init_scheduler, set_target_chat_id, get_target_chat_id
 from logger import logger, notify_error
 
 async def is_user_allowed(update: Update) -> bool:
@@ -167,18 +168,37 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     except Exception as e:
         await notify_error(context.application, update.effective_chat.id, f"Handle message error: {e}")
 
+async def global_error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
+    """
+    Catches exceptions that escape individual handlers/jobs (e.g. errors raised
+    inside the polling loop itself, which no per-handler try/except can reach).
+    Transient network hiccups during long-polling are already retried
+    automatically by python-telegram-bot, so they're just logged quietly here
+    instead of spamming a full traceback / Telegram notification each time.
+    """
+    error = context.error
+    if isinstance(error, (NetworkError, TimedOut)):
+        logger.warning(f"[Network hiccup during polling, PTB will auto-retry]: {error}")
+        return
+
+    logger.error("Unhandled exception", exc_info=error)
+    chat_id = update.effective_chat.id if isinstance(update, Update) and update.effective_chat else get_target_chat_id()
+    if chat_id:
+        await notify_error(context.application, chat_id, f"Unhandled error: {error}")
+
 async def post_init(app: Application):
     init_scheduler(app)
 
 def build_bot_app() -> Application:
     init_db()
-    
+
     app = Application.builder().token(TELEGRAM_BOT_TOKEN).post_init(post_init).build()
-    
+
     app.add_handler(CommandHandler("start", start_command))
     app.add_handler(CommandHandler("help", help_command))
     app.add_handler(CommandHandler("summary", summary_command))
     app.add_handler(CommandHandler("make_daily_note", make_daily_note_command))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
-    
+    app.add_error_handler(global_error_handler)
+
     return app

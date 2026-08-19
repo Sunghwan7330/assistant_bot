@@ -64,6 +64,9 @@ def set_target_chat_id(chat_id: int):
     global target_chat_id
     target_chat_id = chat_id
 
+def get_target_chat_id() -> int:
+    return target_chat_id
+
 async def run_proactive_checkin_job(topic: str):
     if not telegram_app or not target_chat_id:
         logger.info(f"[Scheduler]: Target chat_id not set yet. Skipping checkin: {topic}")
