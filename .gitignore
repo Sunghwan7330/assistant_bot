@@ -4,4 +4,5 @@ assistant.db
 __pycache__/
 *.pyc
 logs/
+.bot.pid
 *.log
