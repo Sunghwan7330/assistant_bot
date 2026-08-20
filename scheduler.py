@@ -3,7 +3,7 @@ from datetime import datetime, timedelta
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from telegram.ext import Application
 
-from config import CHECKIN_SCHEDULES
+from config import CHECKIN_SCHEDULES, ALLOWED_TELEGRAM_USER_ID
 from database import (
     get_today_facts,
     get_recent_chat_logs,
@@ -18,12 +18,35 @@ from logger import logger, notify_error
 
 scheduler = AsyncIOScheduler()
 telegram_app: Application = None
-target_chat_id: int = None
+
+def _default_target_chat_id() -> int:
+    """
+    target_chat_id는 재시작할 때마다 메모리에서 초기화되는데, 사용자가 재시작 후
+    아무 메시지도 보내지 않은 채 스케줄 job(자정 일기, 능동형 체크인)이 먼저 돌면
+    보낼 곳을 몰라 조용히 스킵되어 버린다 (실제로 이 문제로 자정 일기가 생성만
+    되고 전송되지 않는 일이 있었음). 이 봇은 ALLOWED_TELEGRAM_USER_ID로 지정된
+    한 명만 쓰는 개인용 봇이고, 텔레그램 개인 대화방의 chat_id는 상대방 user_id와
+    동일하므로 시작 시점에 바로 채워서 첫 메시지를 기다리지 않게 한다.
+    """
+    if not ALLOWED_TELEGRAM_USER_ID:
+        return None
+    try:
+        return int(ALLOWED_TELEGRAM_USER_ID)
+    except ValueError:
+        logger.warning(f"[Scheduler]: ALLOWED_TELEGRAM_USER_ID가 숫자가 아닙니다: {ALLOWED_TELEGRAM_USER_ID}")
+        return None
+
+target_chat_id: int = _default_target_chat_id()
 
 def init_scheduler(app: Application):
     global telegram_app
     telegram_app = app
-    
+
+    if target_chat_id:
+        logger.info(f"[Scheduler]: target_chat_id 기본값 설정됨 ({target_chat_id})")
+    else:
+        logger.warning("[Scheduler]: target_chat_id 미설정. ALLOWED_TELEGRAM_USER_ID를 확인하세요. 사용자가 메시지를 보낼 때까지 능동형 알림/자정 일기 전송이 스킵됩니다.")
+
     if scheduler.running:
         return
 
