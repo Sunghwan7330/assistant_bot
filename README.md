@@ -1,6 +1,8 @@
 # 🤖 텔레그램 LLM 능동형 개인 비서 봇 (Telegram Proactive Assistant Bot)
 
-**텔레그램과 Google Gemini API**를 결합하여 사용자의 일상을 능동적으로 관찰·수집하고, 수집된 일과를 **옵시디언(Obsidian) 일기**로 자동 기록하며, 과거 일기를 **RAG(검색 증강 생성)**로 조회하는 개인 맞춤형 AI 비서 시스템입니다.
+**텔레그램과 Google Gemini API**를 결합하여 사용자의 일상을 능동적으로 관찰·수집하고, 수집된 일과를 **옵시디언(Obsidian) 일기**로 자동 기록하는 개인 맞춤형 AI 비서 시스템입니다.
+
+> 과거 기록 검색/지식화는 이 봇이 쓰는 `raw/`·`Daily Notes/`를 입력으로 삼는 별도의 **LLM Wiki 파이프라인**(별도 저장소, 이 프로젝트 범위 밖)이 담당합니다. 예전에 있던 ChromaDB 기반 RAG 검색은 이 방식으로 대체되며 제거되었습니다.
 
 ---
 
@@ -17,7 +19,7 @@
    * 페르소나, 사용자 프로필, 대화 분석, 정기 체크포인트, 일기 합성 프롬프트를 완전 분리하여 코드 수정 없이 자유롭게 커스텀 및 확장할 수 있습니다.
 
 4. **과거 날짜 소급 일기 업데이트**
-   * *"어제 강남에서 홍길동 만났어"*, *"8월 10일에 제주도 갔다옴"* 같이 말하면 언어 표현에서 과거 날짜를 자동 감지하여 해당 날짜의 일기 및 ChromaDB RAG 메모리를 업데이트합니다.
+   * *"어제 강남에서 홍길동 만났어"*, *"8월 10일에 제주도 갔다옴"* 같이 말하면 언어 표현에서 과거 날짜를 자동 감지하여 해당 날짜의 일기를 업데이트합니다.
 
 5. **옵시디언 `raw/` 실시간 원본 대화록 기록**
    * 모든 텔레그램 대화 내역이 가공되지 않은 상태로 `OBSIDIAN_VAULT_PATH/raw/YYYY-MM-DD.md` 파일에 실시간 덧붙이기(Append) 저장을 지원합니다.
@@ -30,6 +32,13 @@
 
 8. **일간 회전 로깅 & 텔레그램 에러 알림**
    * `logs/app.log` 파일에 하루 단위로 로그를 분할 보관하며, `NOTIFY_ERRORS_TO_TELEGRAM=true` 설정 시 주요 에러 발생 시 텔레그램으로 시스템 알림을 보냅니다.
+   * long-polling 중 발생하는 일시적 네트워크 오류는 전역 에러 핸들러가 조용히 로그만 남기고(자동 재시도됨), 그 외 진짜 예외만 알림 대상으로 구분합니다.
+
+9. **재기동에도 안전한 능동형 알림**
+   * `ALLOWED_TELEGRAM_USER_ID`를 기동 시점에 바로 알림 대상으로 채워두어, 재시작 직후 사용자가 아직 메시지를 보내지 않은 상태에서도 능동형 체크인·자정 일기 전송이 스킵되지 않습니다.
+
+10. **PID 재사용에 안전한 프로세스 관리 (`bot.sh`)**
+    * `start`/`stop`/`restart`/`status`로 봇을 관리하며, PID가 죽은 프로세스의 것을 재사용한 다른 무관한 프로세스와 우연히 겹치는 경우까지 커맨드라인을 확인해 걸러냅니다.
 
 ---
 
@@ -40,7 +49,7 @@ telegram_assistant_bot/
 ├── config.py             # 설정 파일 (체크인 시간, 경로, 환경변수)
 ├── database.py           # SQLite 연동 (대화 로그, today_facts, 알림 큐)
 ├── llm_engine.py         # Gemini API 호출, 프롬프트 렌더링, 소급 분석
-├── obsidian_writer.py    # 옵시디언 마크다운 일기/raw 로그 저장 & ChromaDB RAG
+├── obsidian_writer.py    # 옵시디언 마크다운 일기/raw 로그 저장
 ├── scheduler.py          # APScheduler 기반 정기 체크포인트 및 자정 일기 트리거
 ├── bot.py                # 텔레그램 봇 이벤트 핸들러 및 에러 처리
 ├── logger.py             # 일간 회전 로깅 및 텔레그램 에러 알림 핸들러
@@ -83,14 +92,17 @@ LOG_DIR=logs
 NOTIFY_ERRORS_TO_TELEGRAM=true
 ```
 
+> `ALLOWED_TELEGRAM_USER_ID`는 접근 제한뿐 아니라 재기동 직후 능동형 알림을 보낼 대상(9번 특징)을 정하는 데도 쓰입니다. 비워두면 봇을 아무나 쓸 수 있게 되고, 재시작 후 사용자가 첫 메시지를 보내기 전까지는 능동형 알림/자정 일기 전송이 스킵됩니다. 개인용으로 쓸 거라면 본인의 텔레그램 숫자 ID로 채워두세요.
+
 ### 2. 비서 봇 실행
 ```bash
 cd telegram_assistant_bot
-./bot.sh start     # 백그라운드 기동
-./bot.sh stop       # 정상 종료
+./bot.sh start     # 백그라운드 기동 (PID: .bot.pid, 로그: logs/bot.out)
+./bot.sh stop       # 정상 종료 (SIGTERM → 10초 대기 → 필요시 SIGKILL)
 ./bot.sh restart
 ./bot.sh status
 ```
+가상환경 경로가 `venv/bin/python`이 아니면 `PYTHON_BIN` 환경변수로 지정할 수 있습니다: `PYTHON_BIN=/path/to/python ./bot.sh start`
 
 ---
 
