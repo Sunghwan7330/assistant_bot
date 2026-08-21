@@ -1,9 +1,6 @@
 import os
 from datetime import datetime
-from typing import List, Dict, Any
-from config import OBSIDIAN_VAULT_PATH, ensure_directories
-
-ensure_directories()
+from config import OBSIDIAN_VAULT_PATH
 
 def save_raw_chat_log(date_str: str, sender: str, text: str) -> None:
     """
@@ -24,8 +21,7 @@ def save_raw_chat_log(date_str: str, sender: str, text: str) -> None:
 
 def save_daily_note(date_str: str, markdown_content: str) -> str:
     """
-    Saves the generated markdown string to Vault/Daily Notes/YYYY-MM-DD.md
-    and updates ChromaDB vector index.
+    Saves the generated markdown string to Vault/Daily Notes/YYYY-MM-DD.md.
     """
     daily_notes_dir = os.path.join(OBSIDIAN_VAULT_PATH, "Daily Notes")
     os.makedirs(daily_notes_dir, exist_ok=True)

@@ -45,15 +45,23 @@ telegram_assistant_bot/
 ├── bot.py                # 텔레그램 봇 이벤트 핸들러 및 에러 처리
 ├── logger.py             # 일간 회전 로깅 및 텔레그램 에러 알림 핸들러
 ├── main.py               # 메인 실행 엔트리포인트
+├── bot.sh                # start/stop/restart/status 실행 스크립트
 ├── prompts/              # 커스터마이징 가능한 프롬프트 마크다운 디렉터리
 │   ├── persona.md        # 비서 페르소나 및 대화 원칙
 │   ├── user_profile.md   # 사용자 기본 프로필 및 루틴 정보
 │   ├── process_message.md# 대화 분석 및 소급 날짜 추출 프롬프트
 │   ├── proactive_checkin.md # 정기 체크포인트 판단 프롬프트
 │   └── daily_note.md     # 자정 마크다운 일기 합성 프롬프트
+├── tests/                # 유닛 테스트 (pytest)
+│   ├── conftest.py       # 테스트용 임시 경로 격리, DB 초기화/정리 fixture
+│   ├── test_config.py
+│   ├── test_database.py
+│   └── test_llm_engine.py
+├── pytest.ini            # pytest 설정
 ├── .env                  # 환경 변수 (API Key, Vault 경로 등)
 ├── .env.example          # 환경 변수 샘플 예시
 ├── requirements.txt      # 파이썬 의존성 목록
+├── requirements-dev.txt  # 테스트 등 개발용 의존성 (pytest, freezegun 등)
 └── venv/                 # 파이썬 가상환경
 ```
 
@@ -78,8 +86,23 @@ NOTIFY_ERRORS_TO_TELEGRAM=true
 ### 2. 비서 봇 실행
 ```bash
 cd telegram_assistant_bot
-./venv/bin/python3 main.py
+./bot.sh start     # 백그라운드 기동
+./bot.sh stop       # 정상 종료
+./bot.sh restart
+./bot.sh status
 ```
+
+---
+
+## 🧪 테스트
+
+```bash
+cd telegram_assistant_bot
+./venv/bin/python -m pip install -r requirements-dev.txt   # 최초 1회
+./venv/bin/python -m pytest
+```
+
+`tests/conftest.py`가 `OBSIDIAN_VAULT_PATH`/`DB_PATH`/`LOG_DIR`을 임시 디렉토리로 격리하므로, 테스트를 돌려도 실제 옵시디언 볼트나 운영 DB는 건드리지 않습니다.
 
 ---
 
