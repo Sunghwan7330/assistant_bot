@@ -1,4 +1,5 @@
 import json
+import time
 from datetime import datetime
 from typing import Dict, Any, List
 from google import genai
@@ -154,19 +155,30 @@ def generate_daily_note_markdown(
         full_chat_str=full_chat_str
     )
 
-    try:
-        response = client.models.generate_content(
-            model=GEMINI_MODEL,
-            contents=prompt
-        )
-        text = response.text.strip()
-        if text.startswith("```markdown"):
-            text = text[11:]
-        elif text.startswith("```"):
-            text = text[3:]
-        if text.endswith("```"):
-            text = text[:-3]
-        return text.strip()
-    except Exception as e:
-        logger.error(f"[Daily Note LLM Error]: {e}")
-        return f"# {date_str} 일과 기록\n\n## 수집된 정보\n" + "\n".join([f"- {f}" for f in today_facts])
+    # 자정 job의 산출물(그 날의 실제 일기)이라 폴백(단순 fact 나열)으로 바로 넘어가기
+    # 전에 일시적 과부하(503 등)는 몇 번 재시도한다. 실제로 이틀 연속 자정 정각에
+    # 503으로 폴백된 사례가 있었음.
+    retry_delays = [5, 15]  # 초 단위. 총 3회 시도.
+    last_error = None
+    for attempt in range(len(retry_delays) + 1):
+        try:
+            response = client.models.generate_content(
+                model=GEMINI_MODEL,
+                contents=prompt
+            )
+            text = response.text.strip()
+            if text.startswith("```markdown"):
+                text = text[11:]
+            elif text.startswith("```"):
+                text = text[3:]
+            if text.endswith("```"):
+                text = text[:-3]
+            return text.strip()
+        except Exception as e:
+            last_error = e
+            if attempt < len(retry_delays):
+                logger.warning(f"[Daily Note LLM Error] (재시도 {attempt + 1}/{len(retry_delays)}, {retry_delays[attempt]}초 후): {e}")
+                time.sleep(retry_delays[attempt])
+
+    logger.error(f"[Daily Note LLM Error]: 재시도 모두 실패, 폴백 사용. 마지막 에러: {last_error}")
+    return f"# {date_str} 일과 기록\n\n## 수집된 정보\n" + "\n".join([f"- {f}" for f in today_facts])
