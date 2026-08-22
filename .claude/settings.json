@@ -1,0 +1,9 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(./bot.sh status*)",
+      "Bash(crontab -l)",
+      "Bash(venv/bin/python -m pytest*)"
+    ]
+  }
+}

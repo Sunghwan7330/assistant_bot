@@ -1,0 +1,98 @@
+# AGENTS.md
+
+This file provides guidance to AI coding agents (Claude Code, Codex, Cursor, etc.) when working with code in this repository.
+
+## Commands
+
+```bash
+# Run the bot (background, PID-file managed)
+./bot.sh start | stop | restart | status
+PYTHON_BIN=/other/venv/bin/python ./bot.sh start   # if venv isn't at ./venv
+
+# Install deps — venv/bin/pip has a broken shebang (baked-in stale path), always go through -m
+venv/bin/python -m pip install -r requirements.txt
+venv/bin/python -m pip install -r requirements-dev.txt   # adds pytest, pytest-asyncio, freezegun
+
+# Tests
+venv/bin/python -m pytest                                    # all
+venv/bin/python -m pytest tests/test_database.py             # one file
+venv/bin/python -m pytest tests/test_database.py::test_reminder_lifecycle   # one test
+
+# Logs
+tail -f logs/bot.out     # stdout/stderr of the process bot.sh manages
+tail -f logs/app.log     # the app's own daily-rotating logger (logger.py)
+```
+
+## Architecture
+
+A single-user Telegram bot (long-polling, `python-telegram-bot`) that acts as a proactive personal
+assistant: it chats naturally, silently extracts "facts" from the conversation, accumulates them
+per day, and at midnight synthesizes the day into a full Obsidian daily note that gets written to
+disk *and* sent back to the user on Telegram.
+
+Message flow (`bot.py:handle_message`):
+1. Every incoming message is saved verbatim to two places: the `chat_logs` SQLite table and
+   `OBSIDIAN_VAULT_PATH/raw/YYYY-MM-DD.md` (append-only, never rewritten).
+2. `llm_engine.process_user_message()` sends persona + user profile + recent history + today's
+   already-extracted facts to Gemini and gets back JSON: `response_text`, `target_date`,
+   `extracted_facts`, `reminder_intent`.
+3. `extracted_facts` are stored in the `today_facts` table keyed by `target_date` — **not always
+   today**. If the user says "어제 XX 했어" the LLM resolves `target_date` to that past date, and
+   the handler regenerates + overwrites that past day's Obsidian note on the spot (retroactive
+   diary edits).
+4. `scheduler.py` (APScheduler, runs in-process on the same asyncio loop) drives everything
+   time-based: 4x/day proactive check-in evaluation (`evaluate_proactive_checkin` decides *whether*
+   to speak, not just what), a 00:00 job that synthesizes + saves + sends the finished daily note,
+   and a 1-minute reminder-queue poll.
+5. `llm_engine.generate_daily_note_markdown()` does the real synthesis per `prompts/daily_note.md`
+   (YAML frontmatter, time-of-day sections, `[[wikilinks]]`). On a transient Gemini failure it
+   retries with 5s/15s backoff (3 attempts total) before falling back to a bare fact list — added
+   after two consecutive midnight runs hit `503` and silently produced degraded notes.
+6. `obsidian_writer.save_daily_note()` overwrites `Vault/Daily Notes/YYYY-MM-DD.md`.
+
+Things a fresh read of the individual files won't make obvious:
+
+- **Prompts are data, not code.** `prompts/*.md` are loaded at runtime (`config.get_prompt`) and
+  filled in with a trivial `{placeholder}` string-replace (`llm_engine.render_template` — not
+  Jinja, no escaping, no conditionals). To change bot behavior/tone/output format, edit the `.md`
+  files first; only touch the Python if the *data passed in* needs to change.
+- **`target_chat_id` (who proactive jobs message) lives as module state in `scheduler.py`,
+  defaulted at import time from `ALLOWED_TELEGRAM_USER_ID`.** A Telegram private-chat `chat_id`
+  equals the other party's `user_id`, so this works for the single-user case this bot is built for.
+  This default exists specifically so a bot restart doesn't leave proactive check-ins/midnight
+  notes silently skipped until the user happens to send a message first (this actually happened in
+  production once — see git log).
+- **No RAG / vector search.** This bot used to embed Daily Notes into ChromaDB for retrieval; that
+  has been fully removed (`llm_engine.py`/`obsidian_writer.py` no longer reference it). Long-term
+  recall and knowledge-base construction now happens in a **completely separate project** — an LLM
+  Wiki built and maintained by Claude Code sessions reading this bot's `raw/` and `Daily Notes/`
+  output — which is not part of this repo. Don't reintroduce RAG here without checking with the
+  user first; that's intentionally this other project's job now.
+- **`OBSIDIAN_VAULT_PATH` currently points into that external wiki project's vault.** This bot only
+  ever writes/reads `raw/` and `Daily Notes/` under it; everything else in that vault (`wiki/`,
+  `AGENT.md`, etc.) belongs to the separate project and should be treated as read-only/out of scope
+  from here.
+- **`bot.sh` verifies PID identity, not just liveness**, before `stop`/`status` act on a PID —
+  it checks `/proc/$pid/cmdline` for this bot's absolute entrypoint path, because a stale PID file
+  pointing at a reused PID would otherwise let it signal an unrelated process.
+
+## Testing
+
+- `tests/conftest.py` sets `OBSIDIAN_VAULT_PATH`/`DB_PATH`/`LOG_DIR` to a fresh temp directory
+  *before any project module is imported*. This works because `python-dotenv`'s `load_dotenv()`
+  defaults to `override=False`, so env vars set first win over `.env`. This is the only thing
+  standing between `pytest` and the real production vault/DB — don't import `config`/`database`/etc.
+  anywhere in a way that could run before `conftest.py` does.
+- `llm_engine.client` is `None` whenever `GEMINI_API_KEY` is unset (true in tests), so
+  `process_user_message`/`generate_daily_note_markdown` naturally exercise their no-API fallback
+  paths with no mocking needed. To test the actual Gemini call path, monkeypatch `llm_engine.client`
+  with a fake object (see `_FakeClient`/`_FlakyModels` in `tests/test_llm_engine.py`) and
+  monkeypatch `llm_engine.time.sleep` to skip real retry delays.
+
+## Git workflow
+
+- Personal single-maintainer project: commits go straight to `main`, no feature branches.
+- Always show `git diff`/`git status` and get explicit confirmation before committing — never commit
+  on an implicit "looks good".
+- Commit messages are Korean, with a short subject line and a bulleted body explaining what changed
+  and *why* (not just what) — check recent `git log` for tone/format before writing one.
