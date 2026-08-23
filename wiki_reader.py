@@ -1,0 +1,66 @@
+"""
+별도의 LLM Wiki 프로젝트가 raw/Daily Notes를 읽어 만들어내는 인물/장소/일 등의
+지식베이스(wiki/*.md)를 이 봇이 참조하기 위한 모듈. 이 봇은 wiki/를 오직
+읽기만 하고 절대 쓰지 않는다 — 유지/갱신은 전적으로 그 별도 프로젝트의 책임.
+
+임베딩/벡터DB 없이 파일명 매칭만으로 검색한다: 위키 컨벤션상 페이지 파일명이
+Obsidian [[링크]] 텍스트와 정확히 일치하므로, 사용자 메시지에 그 이름이 그대로
+등장하는지만 보면 된다 (예: "정승구 잘 지내?" 안에 "정승구"라는 부분 문자열이
+그대로 들어있음).
+"""
+import glob
+import os
+from typing import Any, Dict, List
+
+from config import WIKI_DIR
+from logger import logger
+
+DEFAULT_WIKI_PROFILE = "(위키 프로필이 아직 없습니다. wiki/나.md가 생성되면 자동으로 반영됩니다.)"
+
+# 검색 대상에서 제외하는 카탈로그/메타 페이지. 개별 인물/장소/일 페이지만 검색한다.
+_EXCLUDED_FILENAMES = {"_index.md", "index.md", "log.md", "나.md"}
+
+
+def get_wiki_profile() -> str:
+    """
+    wiki/나.md ("살아있는 자기 프로필")를 그대로 반환한다. prompts/user_profile.md를
+    대체하는 자리 — 정적 템플릿 대신 위키가 계속 갱신하는 실제 프로필을 쓴다.
+    """
+    path = os.path.join(WIKI_DIR, "나.md")
+    if not os.path.exists(path):
+        return DEFAULT_WIKI_PROFILE
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return f.read().strip()
+    except OSError as e:
+        logger.warning(f"[Wiki] 나.md 읽기 실패: {e}")
+        return DEFAULT_WIKI_PROFILE
+
+
+def search_wiki(query: str, max_pages: int = 3, max_chars_per_page: int = 800) -> List[Dict[str, Any]]:
+    """
+    query 문자열에 파일명이 포함되는 wiki 페이지를 찾아 반환한다.
+    """
+    if not query or not os.path.isdir(WIKI_DIR):
+        return []
+
+    matched_paths = []
+    for path in glob.glob(os.path.join(WIKI_DIR, "**", "*.md"), recursive=True):
+        filename = os.path.basename(path)
+        if filename in _EXCLUDED_FILENAMES:
+            continue
+        title = filename[:-3]  # ".md" 제거
+        if title and title in query:
+            matched_paths.append((title, path))
+
+    results = []
+    for title, path in matched_paths[:max_pages]:
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                content = f.read().strip()
+        except OSError as e:
+            logger.warning(f"[Wiki] {path} 읽기 실패: {e}")
+            continue
+        results.append({"title": title, "content": content[:max_chars_per_page]})
+
+    return results

@@ -3,8 +3,8 @@
 당신은 옵시디언 일기 작성 전문 가공자입니다.
 {date_str} 하루 동안 사용자와 비서 봇 간에 수집된 사실(today_facts)과 대화 내역을 바탕으로 옵시디언 Vault에 바로 저장할 수 있는 깔끔한 마크다운 일기(Daily Note)를 작성하세요.
 
-[사용자 기본 프로필]:
-{user_profile}
+[사용자 위키 프로필]:
+{wiki_profile}
 
 [수집된 사실 목록(today_facts)]:
 {facts_summary}

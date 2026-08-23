@@ -11,6 +11,9 @@ ALLOWED_TELEGRAM_USER_ID = os.getenv("ALLOWED_TELEGRAM_USER_ID", "")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.6-flash")
 OBSIDIAN_VAULT_PATH = os.getenv("OBSIDIAN_VAULT_PATH", "/home/chak1212/obsidian_vault")
+# 별도의 LLM Wiki 프로젝트가 관리하는 지식베이스. 이 봇은 읽기만 하고 절대 쓰지
+# 않는다 (ensure_directories()에 WIKI_DIR을 넣지 않는 것도 그래서 의도적임).
+WIKI_DIR = os.getenv("WIKI_DIR", os.path.join(OBSIDIAN_VAULT_PATH, "wiki"))
 DB_PATH = os.getenv("DB_PATH", "assistant.db")
 LOG_DIR = os.getenv("LOG_DIR", "logs")
 NOTIFY_ERRORS_TO_TELEGRAM = os.getenv("NOTIFY_ERRORS_TO_TELEGRAM", "false").lower() == "true"
