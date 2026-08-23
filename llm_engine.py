@@ -7,6 +7,7 @@ from google.genai import types
 
 from config import GEMINI_API_KEY, GEMINI_MODEL, get_prompt
 from logger import logger
+from wiki_reader import get_wiki_profile, search_wiki
 
 client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
 
@@ -45,8 +46,14 @@ def process_user_message(
 
     # Load prompt templates
     persona = get_prompt("persona")
-    user_profile = get_prompt("user_profile")
     template = get_prompt("process_message")
+
+    wiki_matches = search_wiki(user_text)
+    wiki_context = ""
+    if wiki_matches:
+        wiki_context = "\n[관련 위키 페이지]:\n" + "\n".join(
+            f"### {m['title']}\n{m['content']}" for m in wiki_matches
+        )
 
     facts_summary = "\n".join([f"- {f}" for f in today_facts]) if today_facts else "없음"
     recent_history_str = "\n".join([f"{h['sender']}: {h['message_text']}" for h in chat_history[-6:]])
@@ -57,13 +64,14 @@ def process_user_message(
 
     prompt = f"{persona}\n\n" + render_template(
         template,
-        user_profile=user_profile,
+        wiki_profile=get_wiki_profile(),
         current_time=now.strftime("%Y-%m-%d %H:%M:%S"),
         current_date=date_str,
         weekday=weekday_str,
         facts_summary=facts_summary,
         recent_history=recent_history_str,
-        user_text=user_text
+        user_text=user_text,
+        wiki_context=wiki_context
     )
 
     try:
@@ -100,7 +108,6 @@ def evaluate_proactive_checkin(
         return {"should_send": False, "message_to_send": ""}
 
     persona = get_prompt("persona")
-    user_profile = get_prompt("user_profile")
     template = get_prompt("proactive_checkin")
 
     facts_summary = "\n".join([f"- {f}" for f in today_facts]) if today_facts else "없음"
@@ -109,7 +116,7 @@ def evaluate_proactive_checkin(
 
     prompt = f"{persona}\n\n" + render_template(
         template,
-        user_profile=user_profile,
+        wiki_profile=get_wiki_profile(),
         current_time=current_time_str,
         checkin_topic=checkin_topic,
         facts_summary=facts_summary,
@@ -141,7 +148,6 @@ def generate_daily_note_markdown(
     if not client:
         return f"# {date_str} 일과 기록\n\n## 수집된 정보\n" + "\n".join([f"- {f}" for f in today_facts])
 
-    user_profile = get_prompt("user_profile")
     template = get_prompt("daily_note")
 
     facts_summary = "\n".join([f"- {f}" for f in today_facts]) if today_facts else "수집된 정보 없음"
@@ -150,7 +156,7 @@ def generate_daily_note_markdown(
     prompt = render_template(
         template,
         date_str=date_str,
-        user_profile=user_profile,
+        wiki_profile=get_wiki_profile(),
         facts_summary=facts_summary,
         full_chat_str=full_chat_str
     )

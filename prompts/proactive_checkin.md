@@ -2,8 +2,8 @@
 
 스케줄러에 의한 정기 체크포인트 시간이 되었습니다.
 
-[사용자 기본 프로필]:
-{user_profile}
+[사용자 위키 프로필]:
+{wiki_profile}
 
 [현재 시각]: {current_time}
 [체크포인트 주제]: {checkin_topic}

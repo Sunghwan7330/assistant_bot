@@ -33,9 +33,9 @@ disk *and* sent back to the user on Telegram.
 Message flow (`bot.py:handle_message`):
 1. Every incoming message is saved verbatim to two places: the `chat_logs` SQLite table and
    `OBSIDIAN_VAULT_PATH/raw/YYYY-MM-DD.md` (append-only, never rewritten).
-2. `llm_engine.process_user_message()` sends persona + user profile + recent history + today's
-   already-extracted facts to Gemini and gets back JSON: `response_text`, `target_date`,
-   `extracted_facts`, `reminder_intent`.
+2. `llm_engine.process_user_message()` sends persona + wiki profile + recent history + today's
+   already-extracted facts + any matched wiki pages to Gemini and gets back JSON: `response_text`,
+   `target_date`, `extracted_facts`, `reminder_intent`.
 3. `extracted_facts` are stored in the `today_facts` table keyed by `target_date` — **not always
    today**. If the user says "어제 XX 했어" the LLM resolves `target_date` to that past date, and
    the handler regenerates + overwrites that past day's Obsidian note on the spot (retroactive
@@ -62,16 +62,25 @@ Things a fresh read of the individual files won't make obvious:
   This default exists specifically so a bot restart doesn't leave proactive check-ins/midnight
   notes silently skipped until the user happens to send a message first (this actually happened in
   production once — see git log).
-- **No RAG / vector search.** This bot used to embed Daily Notes into ChromaDB for retrieval; that
-  has been fully removed (`llm_engine.py`/`obsidian_writer.py` no longer reference it). Long-term
-  recall and knowledge-base construction now happens in a **completely separate project** — an LLM
-  Wiki built and maintained by Claude Code sessions reading this bot's `raw/` and `Daily Notes/`
-  output — which is not part of this repo. Don't reintroduce RAG here without checking with the
-  user first; that's intentionally this other project's job now.
-- **`OBSIDIAN_VAULT_PATH` currently points into that external wiki project's vault.** This bot only
-  ever writes/reads `raw/` and `Daily Notes/` under it; everything else in that vault (`wiki/`,
-  `AGENT.md`, etc.) belongs to the separate project and should be treated as read-only/out of scope
-  from here.
+- **No embeddings / vector DB.** This bot used to embed Daily Notes into ChromaDB for retrieval;
+  that's fully removed. It still does a form of retrieval, just not vector-based — see
+  `wiki_reader.py` below.
+- **Wiki maintenance and wiki reading are two separate, asymmetric relationships.** Building and
+  updating `wiki/` (turning `raw/`/`Daily Notes/` into `wiki/나.md`, `wiki/people/*.md`, etc.) is
+  entirely the job of a **completely separate project** — an LLM Wiki built and maintained by
+  Claude Code sessions — which is not part of this repo; never write into `wiki/` from here. But
+  this bot *does* read `wiki/` at runtime, via `wiki_reader.py`:
+  - `get_wiki_profile()` reads `wiki/나.md` verbatim and replaces what used to be a static
+    `prompts/user_profile.md` (now deleted) in all three LLM call sites.
+  - `search_wiki()` matches wiki page **filenames** against the user's message text — no embeddings,
+    just substring containment, relying on the wiki's own convention that a page's filename equals
+    the `[[wikilink]]` text used to refer to it, so a mentioned name/place *is* the search key.
+    Matched pages are injected into `process_user_message`'s prompt as `{wiki_context}`. Short common
+    page titles (e.g. `집`, `회사`) will over-match; that's a known/accepted tradeoff, not a bug.
+  - If `WIKI_DIR` doesn't exist (default `OBSIDIAN_VAULT_PATH/wiki`), both functions fall back to
+    empty/default output rather than erroring — don't add directory creation for it anywhere
+    (`ensure_directories()` deliberately excludes `WIKI_DIR`; this bot must never create or write
+    into wiki paths).
 - **`bot.sh` verifies PID identity, not just liveness**, before `stop`/`status` act on a PID —
   it checks `/proc/$pid/cmdline` for this bot's absolute entrypoint path, because a stale PID file
   pointing at a reused PID would otherwise let it signal an unrelated process.
