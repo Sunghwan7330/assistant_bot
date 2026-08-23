@@ -1,6 +1,6 @@
 # 🤖 텔레그램 LLM 능동형 개인 비서 봇 (Telegram Proactive Assistant Bot)
 
-**텔레그램과 Google Gemini API**를 결합하여 사용자의 일상을 능동적으로 관찰·수집하고, 수집된 일과를 **옵시디언(Obsidian) 일기**로 자동 기록하는 개인 맞춤형 AI 비서 시스템입니다.
+**텔레그램과 LLM(Google Gemini 또는 Claude API 중 선택)**을 결합하여 사용자의 일상을 능동적으로 관찰·수집하고, 수집된 일과를 **옵시디언(Obsidian) 일기**로 자동 기록하는 개인 맞춤형 AI 비서 시스템입니다.
 
 > 과거 기록의 지식화(인물/장소/일 단위로 정리·누적)는 이 봇이 쓰는 `raw/`·`Daily Notes/`를 입력으로 삼는 별도의 **LLM Wiki 파이프라인**(별도 저장소, 이 프로젝트 범위 밖)이 담당합니다. 이 봇은 그 결과물인 `wiki/`를 **읽기 전용**으로 참조해 프로필·인물/장소 정보를 대화에 활용하지만, wiki 자체를 쓰거나 갱신하지는 않습니다. 예전에 있던 ChromaDB 기반 RAG 검색은 이 방식으로 완전히 대체되었습니다.
 
@@ -43,6 +43,9 @@
 11. **PID 재사용에 안전한 프로세스 관리 (`bot.sh`)**
     * `start`/`stop`/`restart`/`status`로 봇을 관리하며, PID가 죽은 프로세스의 것을 재사용한 다른 무관한 프로세스와 우연히 겹치는 경우까지 커맨드라인을 확인해 걸러냅니다.
 
+12. **LLM 프로바이더 선택 (Gemini / Claude)**
+    * `LLM_PROVIDER` 환경변수 하나로 Google Gemini와 Claude API(`llm_providers.py`) 사이를 전환합니다. `process_user_message`/`evaluate_proactive_checkin`/`generate_daily_note_markdown` 등 나머지 코드는 어느 쪽을 쓰는지 몰라도 되게 분리돼 있습니다.
+
 ---
 
 ## 📁 디렉토리 구조 (Directory Structure)
@@ -51,7 +54,8 @@
 telegram_assistant_bot/
 ├── config.py             # 설정 파일 (체크인 시간, 경로, 환경변수)
 ├── database.py           # SQLite 연동 (대화 로그, today_facts, 알림 큐)
-├── llm_engine.py         # Gemini API 호출, 프롬프트 렌더링, 소급 분석
+├── llm_engine.py         # 프롬프트 렌더링, 소급 분석 (provider는 llm_providers에 위임)
+├── llm_providers.py      # Gemini/Claude 프로바이더 추상화 (LLM_PROVIDER로 전환)
 ├── obsidian_writer.py    # 옵시디언 마크다운 일기/raw 로그 저장
 ├── wiki_reader.py        # LLM Wiki 읽기 전용 참조 (프로필, 인물/장소 검색)
 ├── scheduler.py          # APScheduler 기반 정기 체크포인트 및 자정 일기 트리거
@@ -69,6 +73,7 @@ telegram_assistant_bot/
 │   ├── test_config.py
 │   ├── test_database.py
 │   ├── test_llm_engine.py
+│   ├── test_llm_providers.py
 │   └── test_wiki_reader.py
 ├── pytest.ini            # pytest 설정
 ├── .env                  # 환경 변수 (API Key, Vault 경로 등)
@@ -88,14 +93,24 @@ telegram_assistant_bot/
 ```env
 TELEGRAM_BOT_TOKEN=your_telegram_bot_token_here
 ALLOWED_TELEGRAM_USER_ID=
+
+# gemini(기본) 또는 claude
+LLM_PROVIDER=gemini
+
 GEMINI_API_KEY=your_gemini_api_key_here
 GEMINI_MODEL=gemini-3.6-flash
+
+ANTHROPIC_API_KEY=your_anthropic_api_key_here
+CLAUDE_MODEL=claude-sonnet-5
+
 OBSIDIAN_VAULT_PATH=/path/to/your/obsidian_vault
 WIKI_DIR=                       # 비워두면 OBSIDIAN_VAULT_PATH/wiki 사용
 DB_PATH=assistant.db
 LOG_DIR=logs
 NOTIFY_ERRORS_TO_TELEGRAM=true
 ```
+
+> `LLM_PROVIDER=claude`로 바꾸면 `ANTHROPIC_API_KEY`만 있으면 되고 `GEMINI_API_KEY`는 없어도 됩니다(반대도 마찬가지). 프롬프트(`prompts/*.md`)는 두 프로바이더가 공유합니다 — Claude는 별도 구조화 출력 API 없이, 프롬프트의 "JSON으로 답하라" 지시와 기존 코드펜스 제거 로직에 그대로 의존합니다.
 
 > `ALLOWED_TELEGRAM_USER_ID`는 접근 제한뿐 아니라 재기동 직후 능동형 알림을 보낼 대상(10번 특징)을 정하는 데도 쓰입니다. 비워두면 봇을 아무나 쓸 수 있게 되고, 재시작 후 사용자가 첫 메시지를 보내기 전까지는 능동형 알림/자정 일기 전송이 스킵됩니다. 개인용으로 쓸 거라면 본인의 텔레그램 숫자 ID로 채워두세요.
 >
