@@ -2,14 +2,13 @@ import json
 import time
 from datetime import datetime
 from typing import Dict, Any, List
-from google import genai
-from google.genai import types
 
-from config import GEMINI_API_KEY, GEMINI_MODEL, get_prompt
+from config import get_prompt
 from logger import logger
 from wiki_reader import get_wiki_profile, search_wiki
+from llm_providers import get_provider
 
-client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
+provider = get_provider()
 
 def clean_json_text(raw_text: str) -> str:
     text = raw_text.strip()
@@ -36,9 +35,9 @@ def process_user_message(
     """
     Processes user incoming message using prompt templates, extracts facts and target date.
     """
-    if not client:
+    if not provider.available:
         return {
-            "response_text": "GEMINI_API_KEY가 설정되지 않았습니다. .env 파일을 확인해 주세요.",
+            "response_text": "LLM API 키가 설정되지 않았습니다. .env 파일을 확인해 주세요.",
             "target_date": date_str,
             "extracted_facts": [],
             "reminder_intent": None
@@ -75,15 +74,8 @@ def process_user_message(
     )
 
     try:
-        response = client.models.generate_content(
-            model=GEMINI_MODEL,
-            contents=prompt,
-            config=types.GenerateContentConfig(
-                response_mime_type="application/json",
-                temperature=0.7
-            )
-        )
-        res_json = json.loads(clean_json_text(response.text))
+        response_text = provider.generate_text(prompt, json_mode=True)
+        res_json = json.loads(clean_json_text(response_text))
         if "target_date" not in res_json or not res_json["target_date"]:
             res_json["target_date"] = date_str
         return res_json
@@ -104,7 +96,7 @@ def evaluate_proactive_checkin(
     """
     Evaluates whether a proactive message should be sent for a scheduled checkpoint.
     """
-    if not client:
+    if not provider.available:
         return {"should_send": False, "message_to_send": ""}
 
     persona = get_prompt("persona")
@@ -124,15 +116,8 @@ def evaluate_proactive_checkin(
     )
 
     try:
-        response = client.models.generate_content(
-            model=GEMINI_MODEL,
-            contents=prompt,
-            config=types.GenerateContentConfig(
-                response_mime_type="application/json",
-                temperature=0.7
-            )
-        )
-        return json.loads(clean_json_text(response.text))
+        response_text = provider.generate_text(prompt, json_mode=True)
+        return json.loads(clean_json_text(response_text))
     except Exception as e:
         logger.error(f"[Proactive Checkin LLM Error]: {e}")
         return {"should_send": False, "message_to_send": ""}
@@ -145,7 +130,7 @@ def generate_daily_note_markdown(
     """
     Synthesizes a structured Obsidian Daily Note in Markdown using prompts/daily_note.md.
     """
-    if not client:
+    if not provider.available:
         return f"# {date_str} 일과 기록\n\n## 수집된 정보\n" + "\n".join([f"- {f}" for f in today_facts])
 
     template = get_prompt("daily_note")
@@ -168,11 +153,7 @@ def generate_daily_note_markdown(
     last_error = None
     for attempt in range(len(retry_delays) + 1):
         try:
-            response = client.models.generate_content(
-                model=GEMINI_MODEL,
-                contents=prompt
-            )
-            text = response.text.strip()
+            text = provider.generate_text(prompt).strip()
             if text.startswith("```markdown"):
                 text = text[11:]
             elif text.startswith("```"):

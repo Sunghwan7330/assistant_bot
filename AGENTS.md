@@ -34,8 +34,8 @@ Message flow (`bot.py:handle_message`):
 1. Every incoming message is saved verbatim to two places: the `chat_logs` SQLite table and
    `OBSIDIAN_VAULT_PATH/raw/YYYY-MM-DD.md` (append-only, never rewritten).
 2. `llm_engine.process_user_message()` sends persona + wiki profile + recent history + today's
-   already-extracted facts + any matched wiki pages to Gemini and gets back JSON: `response_text`,
-   `target_date`, `extracted_facts`, `reminder_intent`.
+   already-extracted facts + any matched wiki pages to the active LLM provider and gets back JSON:
+   `response_text`, `target_date`, `extracted_facts`, `reminder_intent`.
 3. `extracted_facts` are stored in the `today_facts` table keyed by `target_date` — **not always
    today**. If the user says "어제 XX 했어" the LLM resolves `target_date` to that past date, and
    the handler regenerates + overwrites that past day's Obsidian note on the spot (retroactive
@@ -45,13 +45,23 @@ Message flow (`bot.py:handle_message`):
    to speak, not just what), a 00:00 job that synthesizes + saves + sends the finished daily note,
    and a 1-minute reminder-queue poll.
 5. `llm_engine.generate_daily_note_markdown()` does the real synthesis per `prompts/daily_note.md`
-   (YAML frontmatter, time-of-day sections, `[[wikilinks]]`). On a transient Gemini failure it
+   (YAML frontmatter, time-of-day sections, `[[wikilinks]]`). On a transient provider failure it
    retries with 5s/15s backoff (3 attempts total) before falling back to a bare fact list — added
-   after two consecutive midnight runs hit `503` and silently produced degraded notes.
+   after two consecutive midnight runs hit Gemini `503` and silently produced degraded notes.
 6. `obsidian_writer.save_daily_note()` overwrites `Vault/Daily Notes/YYYY-MM-DD.md`.
 
 Things a fresh read of the individual files won't make obvious:
 
+- **The LLM provider is swappable, and `llm_engine.py` doesn't know which one is active.**
+  `llm_providers.get_provider()` picks `GeminiProvider` or `ClaudeProvider` based on `LLM_PROVIDER`
+  (`"gemini"` default, `"claude"` the alternative) and is called once at `llm_engine` import time
+  into the module-level `provider`. Both classes expose the same two-member interface —
+  `.available` (bool) and `.generate_text(prompt, json_mode=False) -> str` — so all three LLM call
+  sites in `llm_engine.py` are provider-agnostic. Claude has no equivalent to Gemini's
+  `response_mime_type="application/json"` enforced-JSON mode in use here; both providers rely on the
+  prompt's own "respond with JSON" instruction plus `clean_json_text()`'s code-fence stripping.
+  Adding a third provider means adding one more class with that interface and one more branch in
+  `get_provider()` — nothing else changes.
 - **Prompts are data, not code.** `prompts/*.md` are loaded at runtime (`config.get_prompt`) and
   filled in with a trivial `{placeholder}` string-replace (`llm_engine.render_template` — not
   Jinja, no escaping, no conditionals). To change bot behavior/tone/output format, edit the `.md`
@@ -92,11 +102,13 @@ Things a fresh read of the individual files won't make obvious:
   defaults to `override=False`, so env vars set first win over `.env`. This is the only thing
   standing between `pytest` and the real production vault/DB — don't import `config`/`database`/etc.
   anywhere in a way that could run before `conftest.py` does.
-- `llm_engine.client` is `None` whenever `GEMINI_API_KEY` is unset (true in tests), so
-  `process_user_message`/`generate_daily_note_markdown` naturally exercise their no-API fallback
-  paths with no mocking needed. To test the actual Gemini call path, monkeypatch `llm_engine.client`
-  with a fake object (see `_FakeClient`/`_FlakyModels` in `tests/test_llm_engine.py`) and
-  monkeypatch `llm_engine.time.sleep` to skip real retry delays.
+- `llm_engine.provider.available` is `False` whenever both `GEMINI_API_KEY` and `ANTHROPIC_API_KEY`
+  are unset (true in tests — conftest blanks both), so `process_user_message`/
+  `generate_daily_note_markdown` naturally exercise their no-API fallback paths with no mocking
+  needed. To test the actual generation path, monkeypatch `llm_engine.provider` with a fake object
+  implementing `.available`/`.generate_text` (see `_FlakyProvider` in `tests/test_llm_engine.py`)
+  and monkeypatch `llm_engine.time.sleep` to skip real retry delays. `tests/test_llm_providers.py`
+  covers `get_provider()`'s branching and each provider's `.available` logic directly.
 
 ## Git workflow
 
