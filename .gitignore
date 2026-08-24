@@ -7,3 +7,4 @@ logs/
 .bot.pid
 *.log
 .pytest_cache/
+.coverage

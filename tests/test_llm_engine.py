@@ -46,6 +46,102 @@ def test_process_user_message_without_api_key_returns_safe_fallback():
     assert "LLM API 키" in result["response_text"]
 
 
+class _FakeProvider:
+    """generate_text 호출 시 미리 정해둔 텍스트를 그대로 돌려주는 가짜 provider.
+    llm_engine이 실제로 보낸 prompt/json_mode를 기록해서 검증에 쓸 수 있다."""
+
+    available = True
+
+    def __init__(self, response_text):
+        self.response_text = response_text
+        self.last_prompt = None
+        self.last_json_mode = None
+
+    def generate_text(self, prompt, json_mode=False):
+        self.last_prompt = prompt
+        self.last_json_mode = json_mode
+        return self.response_text
+
+
+def test_process_user_message_returns_parsed_json_on_success(monkeypatch):
+    fake_provider = _FakeProvider(
+        '{"response_text": "안녕하세요!", "target_date": "2026-08-19", '
+        '"extracted_facts": ["아침 산책함"], "reminder_intent": null}'
+    )
+    monkeypatch.setattr(llm_engine, "provider", fake_provider)
+
+    result = process_user_message(
+        user_text="아침에 산책했어요",
+        chat_history=[],
+        today_facts=[],
+        date_str="2026-08-19",
+    )
+
+    assert result == {
+        "response_text": "안녕하세요!",
+        "target_date": "2026-08-19",
+        "extracted_facts": ["아침 산책함"],
+        "reminder_intent": None,
+    }
+    assert fake_provider.last_json_mode is True  # JSON 강제 모드로 호출했는지
+
+
+def test_process_user_message_defaults_target_date_when_llm_omits_it(monkeypatch):
+    fake_provider = _FakeProvider(
+        '{"response_text": "네!", "extracted_facts": [], "reminder_intent": null}'
+    )
+    monkeypatch.setattr(llm_engine, "provider", fake_provider)
+
+    result = process_user_message(
+        user_text="ㅇㅇ",
+        chat_history=[],
+        today_facts=[],
+        date_str="2026-08-19",
+    )
+
+    assert result["target_date"] == "2026-08-19"
+
+
+def test_process_user_message_falls_back_on_malformed_json(monkeypatch):
+    fake_provider = _FakeProvider("이건 JSON이 아닙니다")
+    monkeypatch.setattr(llm_engine, "provider", fake_provider)
+
+    result = process_user_message(
+        user_text="테스트",
+        chat_history=[],
+        today_facts=[],
+        date_str="2026-08-19",
+    )
+
+    assert result["response_text"] == "죄송합니다, 대화 처리 중 오류가 발생했습니다."
+    assert result["target_date"] == "2026-08-19"
+    assert result["extracted_facts"] == []
+
+
+def test_process_user_message_injects_matched_wiki_pages_into_prompt(monkeypatch):
+    # wiki_reader.search_wiki 자체는 tests/test_wiki_reader.py에서 따로 검증하니,
+    # 여기서는 llm_engine이 그 결과를 실제로 프롬프트에 꽂아 넣는지만 확인한다.
+    monkeypatch.setattr(
+        llm_engine,
+        "search_wiki",
+        lambda query: [{"title": "정승구", "content": "- 2021-12 결혼"}],
+    )
+    fake_provider = _FakeProvider(
+        '{"response_text": "네", "extracted_facts": [], "reminder_intent": null}'
+    )
+    monkeypatch.setattr(llm_engine, "provider", fake_provider)
+
+    process_user_message(
+        user_text="정승구 잘 지내?",
+        chat_history=[],
+        today_facts=[],
+        date_str="2026-08-19",
+    )
+
+    assert "정승구" in fake_provider.last_prompt
+    assert "2021-12 결혼" in fake_provider.last_prompt
+
+
 class _FlakyProvider:
     """지정한 횟수만큼 실패한 뒤 성공하는 가짜 provider."""
 
