@@ -107,12 +107,14 @@ files — if you change the rules, update both by hand.
 
 ## 컨벤션
 
-- 파일명은 Daily Notes에서 이미 쓰인 `[[링크 텍스트]]`와 정확히 일치시킨다 (Obsidian이 폴더와 무관하게 파일명으로 링크를 연결하기 때문).
+- 파일명은 Daily Notes에서 이미 쓰인 `[[링크 텍스트]]`와 정확히 일치시킨다 (Obsidian이 폴더와 무관하게 파일명으로 링크를 연결하기 때문). 단, **사람 페이지의 파일명은 실명을 우선한다** — 실명이 확인되면 별명/호칭(예: "성우형", "박동석 책임")이 아니라 실명(예: "문성우", "박동석")으로 파일명을 짓는다. 직급·직책은 파일명에 붙이지 않는다.
+  - Daily Notes/raw는 여전히 봇이 원래 쓰던 호칭(별명, "OOO 책임" 등)으로 링크를 걸어올 수 있다 — 이 링크가 실명 파일로 정상 연결되도록 해당 인물 페이지 frontmatter에 `aliases: [별명, "OOO 책임"]`를 등록해둔다. 실명이 아직 확인 안 된 사람은 지금까지처럼 별명/호칭 그대로 파일명을 쓰고, 나중에 실명이 밝혀지면 실명으로 리네임 + 기존 이름을 alias로 남긴다.
 - frontmatter 예시:
   ```yaml
   ---
   type: person # person | place | project | health | goal | reflection
   tags: []
+  aliases: [] # 실명이 아닌 다른 호칭으로 Daily Notes/raw에서 링크될 경우에만
   first_mentioned: 2026-08-13
   last_updated: 2026-08-13
   ---
