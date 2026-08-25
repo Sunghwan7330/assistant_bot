@@ -2,7 +2,7 @@
 
 **텔레그램과 LLM(Google Gemini 또는 Claude API 중 선택)**을 결합하여 사용자의 일상을 능동적으로 관찰·수집하고, 수집된 일과를 **옵시디언(Obsidian) 일기**로 자동 기록하는 개인 맞춤형 AI 비서 시스템입니다.
 
-> 과거 기록의 지식화(인물/장소/일 단위로 정리·누적)는 이 봇이 쓰는 `raw/`·`Daily Notes/`를 입력으로 삼는 별도의 **LLM Wiki 파이프라인**(별도 저장소, 이 프로젝트 범위 밖)이 담당합니다. 이 봇은 그 결과물인 `wiki/`를 **읽기 전용**으로 참조해 프로필·인물/장소 정보를 대화에 활용하지만, wiki 자체를 쓰거나 갱신하지는 않습니다. 예전에 있던 ChromaDB 기반 RAG 검색은 이 방식으로 완전히 대체되었습니다.
+> 과거 기록의 지식화(인물/장소/일 단위로 정리·누적)는 이 봇이 쓰는 `raw/`·`Daily Notes/`를 입력으로 삼는 별도의 **LLM Wiki 파이프라인**(Claude Code 세션이 그 볼트 안에서 직접 운영, 이 봇 코드의 범위 밖)이 담당합니다. 이 봇은 그 결과물인 `wiki/`를 **읽기 전용**으로 참조해 프로필·인물/장소 정보를 대화에 활용하지만, wiki 자체를 쓰거나 갱신하지는 않습니다. 예전에 있던 ChromaDB 기반 RAG 검색은 이 방식으로 완전히 대체되었습니다. 그 파이프라인의 운영 규칙 문서(`wiki-AGENTS.md`)는 이 레포에 실제 내용으로 커밋해뒀습니다 — 봇 기능과 같은 곳에서 확인·수정할 수 있고, 이 레포를 클론한 사람도 그대로 복사해 자기 볼트에 유사한 wiki를 구성할 수 있습니다. 다만 실제 개인 기록(볼트에 쌓이는 raw/wiki 내용)은 이 레포에 전혀 들어오지 않습니다.
 
 ---
 
@@ -63,6 +63,7 @@ telegram_assistant_bot/
 ├── logger.py             # 일간 회전 로깅 및 텔레그램 에러 알림 핸들러
 ├── main.py               # 메인 실행 엔트리포인트
 ├── bot.sh                # start/stop/restart/status 실행 스크립트
+├── wiki-AGENTS.md        # LLM Wiki 볼트용 운영 규칙 (범용, 실제 볼트에 복사해서 씀)
 ├── prompts/              # 커스터마이징 가능한 프롬프트 마크다운 디렉터리
 │   ├── persona.md        # 비서 페르소나 및 대화 원칙
 │   ├── process_message.md# 대화 분석 및 소급 날짜 추출 프롬프트
@@ -70,10 +71,12 @@ telegram_assistant_bot/
 │   └── daily_note.md     # 자정 마크다운 일기 합성 프롬프트
 ├── tests/                # 유닛 테스트 (pytest)
 │   ├── conftest.py       # 테스트용 임시 경로 격리, DB 초기화/정리 fixture
+│   ├── test_bot.py
 │   ├── test_config.py
 │   ├── test_database.py
 │   ├── test_llm_engine.py
 │   ├── test_llm_providers.py
+│   ├── test_scheduler.py
 │   └── test_wiki_reader.py
 ├── pytest.ini            # pytest 설정
 ├── .env                  # 환경 변수 (API Key, Vault 경로 등)
@@ -115,6 +118,8 @@ NOTIFY_ERRORS_TO_TELEGRAM=true
 > `ALLOWED_TELEGRAM_USER_ID`는 접근 제한뿐 아니라 재기동 직후 능동형 알림을 보낼 대상(10번 특징)을 정하는 데도 쓰입니다. 비워두면 봇을 아무나 쓸 수 있게 되고, 재시작 후 사용자가 첫 메시지를 보내기 전까지는 능동형 알림/자정 일기 전송이 스킵됩니다. 개인용으로 쓸 거라면 본인의 텔레그램 숫자 ID로 채워두세요.
 >
 > `WIKI_DIR`은 LLM Wiki 프로젝트의 `wiki/` 폴더 경로입니다. 이 봇은 여기서 프로필(`나.md`)과 인물/장소 페이지를 **읽기만** 합니다 — 디렉토리가 없어도 조용히 빈 결과로 폴백하니 wiki 파이프라인을 아직 안 쓰신다면 그냥 비워두셔도 됩니다.
+>
+> `wiki-AGENTS.md`는 실제 볼트(`WIKI_DIR`이 가리키는 곳)에서 Claude Code가 wiki를 ingest/query/lint할 때 따르는 운영 규칙의 **범용 사본**입니다. 이 봇 코드는 이 파일을 전혀 읽지 않습니다. 새 볼트를 만드실 때 `cp wiki-AGENTS.md /path/to/your/vault/AGENTS.md`로 그대로 복사해서 시작하시면 됩니다 — 이 사본과 실제 볼트에 있는 파일은 서로 독립적이라, 운영 규칙을 바꾸면 양쪽 다 손으로 갱신해야 합니다.
 
 ### 2. 비서 봇 실행
 ```bash

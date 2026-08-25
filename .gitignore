@@ -8,3 +8,8 @@ logs/
 *.log
 .pytest_cache/
 .coverage
+
+# 로컬 개발/테스트용 옵시디언 볼트 (선택사항). OBSIDIAN_VAULT_PATH/WIKI_DIR을
+# 실제 개인 데이터가 담긴 볼트로 잡고 테스트하고 싶을 때 이 경로에 두면 된다.
+# 개인정보가 들어갈 수 있는 자리라 절대 커밋하지 않는다.
+.local-vault/
