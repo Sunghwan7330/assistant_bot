@@ -91,6 +91,14 @@ Things a fresh read of the individual files won't make obvious:
     empty/default output rather than erroring — don't add directory creation for it anywhere
     (`ensure_directories()` deliberately excludes `WIKI_DIR`; this bot must never create or write
     into wiki paths).
+- **`wiki-AGENTS.md` is a real, portable, committed copy of the wiki vault's operating rules**
+  (ingest/query/lint — read by Claude Code, or another AI coding agent, running *inside* that vault;
+  this bot's Python code never reads it). Unlike everything else that touches the wiki, this file is
+  intentionally checked in as actual content, not just a reference to an external path — the goal is
+  that anyone cloning this repo can `cp wiki-AGENTS.md /path/to/their/vault/AGENTS.md` and get a
+  working wiki setup, and that changing this bot's behavior and changing the wiki's rules can happen
+  in the same commit. It is **not** kept in sync with any specific live vault automatically — if the
+  rules change, update both copies by hand.
 - **`bot.sh` verifies PID identity, not just liveness**, before `stop`/`status` act on a PID —
   it checks `/proc/$pid/cmdline` for this bot's absolute entrypoint path, because a stale PID file
   pointing at a reused PID would otherwise let it signal an unrelated process.
