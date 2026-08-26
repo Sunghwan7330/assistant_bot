@@ -121,7 +121,15 @@ NOTIFY_ERRORS_TO_TELEGRAM=true
 >
 > `wiki-AGENTS.md`는 실제 볼트(`WIKI_DIR`이 가리키는 곳)에서 Claude Code가 wiki를 ingest/query/lint할 때 따르는 운영 규칙의 **범용 사본**입니다. 이 봇 코드는 이 파일을 전혀 읽지 않습니다. 새 볼트를 만드실 때 `cp wiki-AGENTS.md /path/to/your/vault/AGENTS.md`로 그대로 복사해서 시작하시면 됩니다 — 이 사본과 실제 볼트에 있는 파일은 서로 독립적이라, 운영 규칙을 바꾸면 양쪽 다 손으로 갱신해야 합니다.
 
-### 2. 비서 봇 실행
+### 2. LLM Wiki 주기적 compile (수동/외부 스케줄 필요)
+
+이 봇은 `raw/`·`Daily Notes/`를 쌓기만 할 뿐, `wiki/`를 직접 갱신하지 않습니다 (읽기 전용 참조). `wiki/`가 실제로 채워지고 계속 최신 상태를 유지하려면, **주기적으로 볼트 안에서 `wiki-AGENTS.md`(또는 `AGENTS.md`)의 ingest 절차를 실행**해줘야 합니다 — 예: 매일 "compile" / "위키에 반영해줘"라고 요청.
+
+- 이 작업은 의도적으로 봇 코드에 통합돼 있지 않습니다. 어떤 AI 코딩 에이전트(Claude Code, Codex, Cursor 등)를 쓸지는 사람마다 다르므로, 특정 CLI를 봇의 하드 디펜던시로 만들지 않기 위함입니다.
+- 직접 대화창에서 그때그때 요청해도 되고, 시스템 cron 등으로 주기 실행하도록 자동화해도 됩니다 (예: `claude -p "compile" --allowedTools "Read Write Edit Grep Glob Bash" --output-format text`를 볼트 디렉터리에서 실행).
+- 오래 방치하면 `wiki/log.md`의 날짜 커서가 밀려서 반영할 raw/Daily Notes가 계속 쌓이기만 하고, 봇의 `search_wiki()`/`get_wiki_profile()`이 참조하는 내용도 오래된 상태로 남습니다.
+
+### 3. 비서 봇 실행
 ```bash
 cd telegram_assistant_bot
 ./bot.sh start     # 백그라운드 기동 (PID: .bot.pid, 로그: logs/bot.out)
