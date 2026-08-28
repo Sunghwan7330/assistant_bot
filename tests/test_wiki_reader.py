@@ -4,7 +4,13 @@ import shutil
 import pytest
 
 from config import WIKI_DIR
-from wiki_reader import DEFAULT_WIKI_PROFILE, get_wiki_profile, search_wiki
+from wiki_reader import (
+    DEFAULT_SCHEDULE_CONTEXT,
+    DEFAULT_WIKI_PROFILE,
+    get_schedule_context,
+    get_wiki_profile,
+    search_wiki,
+)
 
 
 @pytest.fixture(autouse=True)
@@ -81,3 +87,49 @@ def test_search_wiki_truncates_long_pages():
     results = search_wiki("정승구", max_chars_per_page=100)
 
     assert len(results[0]["content"]) == 100
+
+
+def test_get_schedule_context_returns_default_when_missing():
+    assert get_schedule_context() == DEFAULT_SCHEDULE_CONTEXT
+
+
+def test_get_schedule_context_reads_both_files():
+    _write("schedule/기념일.md", "- 01-30 (양력): 생일")
+    _write("schedule/일정.md", "- 2026-08-22 (토): 친구 모임")
+
+    result = get_schedule_context()
+
+    assert "### 기념일" in result
+    assert "- 01-30 (양력): 생일" in result
+    assert "### 일정" in result
+    assert "- 2026-08-22 (토): 친구 모임" in result
+
+
+def test_get_schedule_context_handles_only_one_file_present():
+    _write("schedule/기념일.md", "- 01-30 (양력): 생일")
+
+    result = get_schedule_context()
+
+    assert "### 기념일" in result
+    assert "### 일정" not in result
+
+
+def test_get_schedule_context_picks_up_new_files_without_code_changes():
+    # 파일명을 하드코딩하지 않고 glob으로 찾으므로, wiki-AGENTS.md 쪽에 세 번째
+    # 파일(예: 휴가.md)이 새로 생겨도 코드 수정 없이 자동으로 포함돼야 한다.
+    _write("schedule/휴가.md", "- 2026-09-01 ~ 09-03: 여름 휴가")
+
+    result = get_schedule_context()
+
+    assert "### 휴가" in result
+    assert "여름 휴가" in result
+
+
+def test_get_schedule_context_excludes_index_file():
+    _write("schedule/_index.md", "카탈로그")
+    _write("schedule/기념일.md", "- 01-30 (양력): 생일")
+
+    result = get_schedule_context()
+
+    assert "### _index" not in result
+    assert "카탈로그" not in result

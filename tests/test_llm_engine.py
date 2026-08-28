@@ -1,5 +1,11 @@
 import llm_engine
-from llm_engine import clean_json_text, render_template, process_user_message, generate_daily_note_markdown
+from llm_engine import (
+    clean_json_text,
+    render_template,
+    process_user_message,
+    evaluate_proactive_checkin,
+    generate_daily_note_markdown,
+)
 
 
 def test_clean_json_text_strips_json_fence():
@@ -140,6 +146,28 @@ def test_process_user_message_injects_matched_wiki_pages_into_prompt(monkeypatch
 
     assert "정승구" in fake_provider.last_prompt
     assert "2021-12 결혼" in fake_provider.last_prompt
+
+
+def test_evaluate_proactive_checkin_includes_schedule_context_in_prompt(monkeypatch):
+    monkeypatch.setattr(
+        llm_engine,
+        "get_schedule_context",
+        lambda: "### 다가오는 일정\n- 2026-08-22 (토): 친구 모임",
+    )
+    fake_provider = _FakeProvider(
+        '{"should_send": true, "message_to_send": "내일 모임 있으시죠?"}'
+    )
+    monkeypatch.setattr(llm_engine, "provider", fake_provider)
+
+    result = evaluate_proactive_checkin(
+        checkin_topic="퇴근 및 저녁 일정 확인",
+        today_facts=[],
+        chat_history=[],
+    )
+
+    assert result == {"should_send": True, "message_to_send": "내일 모임 있으시죠?"}
+    assert "2026-08-22" in fake_provider.last_prompt
+    assert "친구 모임" in fake_provider.last_prompt
 
 
 class _FlakyProvider:
