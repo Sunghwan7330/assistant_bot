@@ -5,7 +5,7 @@ from typing import Dict, Any, List
 
 from config import get_prompt
 from logger import logger
-from wiki_reader import get_wiki_profile, search_wiki
+from wiki_reader import get_wiki_profile, search_wiki, get_schedule_context
 from llm_providers import get_provider
 
 provider = get_provider()
@@ -112,7 +112,8 @@ def evaluate_proactive_checkin(
         current_time=current_time_str,
         checkin_topic=checkin_topic,
         facts_summary=facts_summary,
-        recent_history=recent_history_str
+        recent_history=recent_history_str,
+        schedule_context=get_schedule_context()
     )
 
     try:

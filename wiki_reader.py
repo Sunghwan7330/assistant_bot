@@ -16,6 +16,7 @@ from config import WIKI_DIR
 from logger import logger
 
 DEFAULT_WIKI_PROFILE = "(위키 프로필이 아직 없습니다. wiki/나.md가 생성되면 자동으로 반영됩니다.)"
+DEFAULT_SCHEDULE_CONTEXT = "(등록된 일정/기념일이 없습니다.)"
 
 # 검색 대상에서 제외하는 카탈로그/메타 페이지. 개별 인물/장소/일 페이지만 검색한다.
 _EXCLUDED_FILENAMES = {"_index.md", "index.md", "log.md", "나.md"}
@@ -35,6 +36,37 @@ def get_wiki_profile() -> str:
     except OSError as e:
         logger.warning(f"[Wiki] 나.md 읽기 실패: {e}")
         return DEFAULT_WIKI_PROFILE
+
+
+def get_schedule_context() -> str:
+    """
+    wiki/schedule/ 아래의 .md 파일(기념일.md, 일정.md 등)을 전부 그대로 반환한다.
+    파일명을 하드코딩하지 않고 glob으로 찾는다 — wiki-AGENTS.md가 바뀌어 세 번째
+    파일이 추가되거나 이름이 바뀌어도 코드 수정 없이 따라간다. 파일명 자체가 이미
+    한글 라벨이라 별도 매핑도 필요 없다. 날짜 파싱도 하지 않는다 — wiki-AGENTS.md
+    설계대로 자연어 원문을 그대로 넘겨서 LLM이 오늘/가까운 날짜에 해당하는 항목이
+    있는지 스스로 판단하게 한다. 능동형 체크인이 먼저 말을 걸 때 참고하는 자리.
+    """
+    schedule_dir = os.path.join(WIKI_DIR, "schedule")
+    if not os.path.isdir(schedule_dir):
+        return DEFAULT_SCHEDULE_CONTEXT
+
+    sections = []
+    for path in sorted(glob.glob(os.path.join(schedule_dir, "*.md"))):
+        filename = os.path.basename(path)
+        if filename in _EXCLUDED_FILENAMES:
+            continue
+        label = filename[:-3]  # ".md" 제거
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                content = f.read().strip()
+        except OSError as e:
+            logger.warning(f"[Wiki] {path} 읽기 실패: {e}")
+            continue
+        if content:
+            sections.append(f"### {label}\n{content}")
+
+    return "\n\n".join(sections) if sections else DEFAULT_SCHEDULE_CONTEXT
 
 
 def search_wiki(query: str, max_pages: int = 3, max_chars_per_page: int = 800) -> List[Dict[str, Any]]:
