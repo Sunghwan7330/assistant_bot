@@ -55,13 +55,34 @@ Things a fresh read of the individual files won't make obvious:
 - **The LLM provider is swappable, and `llm_engine.py` doesn't know which one is active.**
   `llm_providers.get_provider()` picks `GeminiProvider` or `ClaudeProvider` based on `LLM_PROVIDER`
   (`"gemini"` default, `"claude"` the alternative) and is called once at `llm_engine` import time
-  into the module-level `provider`. Both classes expose the same two-member interface —
-  `.available` (bool) and `.generate_text(prompt, json_mode=False) -> str` — so all three LLM call
-  sites in `llm_engine.py` are provider-agnostic. Claude has no equivalent to Gemini's
-  `response_mime_type="application/json"` enforced-JSON mode in use here; both providers rely on the
-  prompt's own "respond with JSON" instruction plus `clean_json_text()`'s code-fence stripping.
-  Adding a third provider means adding one more class with that interface and one more branch in
-  `get_provider()` — nothing else changes.
+  into the module-level `provider`. Both classes expose the same interface — `.available` (bool),
+  `.generate_text(prompt, json_mode=False) -> str`, and `.generate_with_tools(prompt, tools,
+  tool_executor, max_rounds=3) -> str` — so every LLM call site in `llm_engine.py` is
+  provider-agnostic. Claude has no equivalent to Gemini's `response_mime_type="application/json"`
+  enforced-JSON mode; neither method uses forced JSON on either provider (`generate_with_tools`
+  can't combine tools with Gemini's forced-JSON mime type at all) — both rely on the prompt's own
+  "respond with JSON" instruction plus `clean_json_text()`'s code-fence stripping. Adding a third
+  provider means adding one more class with that interface and one more branch in `get_provider()`
+  — nothing else changes.
+- **`process_user_message` uses real multi-turn tool use, not just injected context.** `bot_tools.py`
+  declares two tools (`read_daily_note(date)`, `read_wiki_page(path)`) in one provider-neutral JSON
+  Schema-ish spec (`TOOL_SPECS`) that both providers translate to their own tool-call format, and one
+  dispatcher (`execute_tool`) that both call back into. When the model doesn't need to look anything
+  up (the common case — logging today's events), it answers in a single turn, same cost as before;
+  when it does (e.g. "8월 15일 일기 알려줘"), `generate_with_tools` loops (bounded by `max_rounds`,
+  default 3) calling `execute_tool` and feeding the result back until the model returns final text.
+  `execute_tool` never raises — a failure becomes a text result the model can react to (e.g. "그 날짜엔
+  기록이 없습니다"), because a raised exception would break the loop with no way to recover.
+  `read_daily_note`/`read_wiki_page` themselves live in `obsidian_writer.py`/`wiki_reader.py` next to
+  the other file-access functions, not in `bot_tools.py` — that file only holds the schema and the
+  dispatch. Both reject path-traversal-ish input (`read_daily_note` via a strict `YYYY-MM-DD` regex,
+  `read_wiki_page` via `os.path.realpath` + a `WIKI_DIR`-prefix check) since the arguments are
+  LLM-supplied. **The exact Gemini function-calling response shape does not match the SDK's own
+  published README example** (confirmed by hitting both live): `response.function_calls[0]` is
+  already the `FunctionCall` object (`.name`/`.args` directly, not nested under `.function_call`),
+  and the function-response turn must use `Content(role="user", ...)` — `role="tool"` from the docs
+  is rejected with a 400. Don't "fix" these back to match the docs without testing against the real
+  API first.
 - **Prompts are data, not code.** `prompts/*.md` are loaded at runtime (`config.get_prompt`) and
   filled in with a trivial `{placeholder}` string-replace (`llm_engine.render_template` — not
   Jinja, no escaping, no conditionals). To change bot behavior/tone/output format, edit the `.md`
@@ -114,9 +135,16 @@ Things a fresh read of the individual files won't make obvious:
   are unset (true in tests — conftest blanks both), so `process_user_message`/
   `generate_daily_note_markdown` naturally exercise their no-API fallback paths with no mocking
   needed. To test the actual generation path, monkeypatch `llm_engine.provider` with a fake object
-  implementing `.available`/`.generate_text` (see `_FlakyProvider` in `tests/test_llm_engine.py`)
-  and monkeypatch `llm_engine.time.sleep` to skip real retry delays. `tests/test_llm_providers.py`
-  covers `get_provider()`'s branching and each provider's `.available` logic directly.
+  implementing `.available`/`.generate_text` (see `_FlakyProvider` in `tests/test_llm_engine.py`) or
+  `.generate_with_tools` (see `_FakeProvider`/`_ToolCallingProvider` in the same file) and
+  monkeypatch `llm_engine.time.sleep` to skip real retry delays. `tests/test_llm_providers.py`
+  covers `get_provider()`'s branching, each provider's `.available` logic, and each provider's
+  `generate_with_tools` tool-call loop directly — by constructing the provider with
+  `GeminiProvider.__new__(GeminiProvider)` (skips `__init__`, so no real API key needed) and
+  assigning a fake `._client` that mimics the SDK response shapes those tests were built against
+  (see the AGENTS.md architecture note above about the real vs. documented Gemini shape). When
+  changing `generate_with_tools` for either provider, re-verify against the live API — the mocks
+  encode the *observed* shape, and a docs-consistent-but-wrong change would still pass them.
 
 ## Git workflow
 
