@@ -9,6 +9,7 @@ from wiki_reader import (
     DEFAULT_WIKI_PROFILE,
     get_schedule_context,
     get_wiki_profile,
+    read_wiki_page,
     search_wiki,
 )
 
@@ -133,3 +134,18 @@ def test_get_schedule_context_excludes_index_file():
 
     assert "### _index" not in result
     assert "카탈로그" not in result
+
+
+def test_read_wiki_page_returns_none_when_missing():
+    assert read_wiki_page("people/없는사람.md") is None
+
+
+def test_read_wiki_page_reads_existing_page():
+    _write("people/정승구.md", "- 2021-12 결혼")
+
+    assert read_wiki_page("people/정승구.md") == "- 2021-12 결혼"
+
+
+def test_read_wiki_page_rejects_path_traversal():
+    with pytest.raises(ValueError):
+        read_wiki_page("../../etc/passwd")

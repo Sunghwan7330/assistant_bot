@@ -7,6 +7,7 @@ from config import get_prompt
 from logger import logger
 from wiki_reader import get_wiki_profile, search_wiki, get_schedule_context
 from llm_providers import get_provider
+from bot_tools import TOOL_SPECS, execute_tool
 
 provider = get_provider()
 
@@ -74,7 +75,7 @@ def process_user_message(
     )
 
     try:
-        response_text = provider.generate_text(prompt, json_mode=True)
+        response_text = provider.generate_with_tools(prompt, tools=TOOL_SPECS, tool_executor=execute_tool)
         res_json = json.loads(clean_json_text(response_text))
         if "target_date" not in res_json or not res_json["target_date"]:
             res_json["target_date"] = date_str

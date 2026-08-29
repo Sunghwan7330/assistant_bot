@@ -10,7 +10,7 @@ Obsidian [[링크]] 텍스트와 정확히 일치하므로, 사용자 메시지�
 """
 import glob
 import os
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 from config import WIKI_DIR
 from logger import logger
@@ -67,6 +67,28 @@ def get_schedule_context() -> str:
             sections.append(f"### {label}\n{content}")
 
     return "\n\n".join(sections) if sections else DEFAULT_SCHEDULE_CONTEXT
+
+
+def read_wiki_page(relative_path: str) -> Optional[str]:
+    """
+    WIKI_DIR 기준 상대경로(예: "people/정승구.md")로 특정 위키 페이지를 읽어서
+    반환한다. LLM이 tool call 인자로 넘기는 값이라 WIKI_DIR 밖으로 못 벗어나게
+    막는다 ("../../"류 경로 탈출 방지) — realpath로 풀어서 WIKI_DIR 하위인지
+    확인. 파일이 없으면 None.
+    """
+    candidate = os.path.realpath(os.path.join(WIKI_DIR, relative_path))
+    wiki_root = os.path.realpath(WIKI_DIR)
+    if os.path.commonpath([candidate, wiki_root]) != wiki_root:
+        raise ValueError(f"wiki 폴더 밖의 경로는 읽을 수 없습니다: {relative_path}")
+
+    if not os.path.isfile(candidate):
+        return None
+    try:
+        with open(candidate, "r", encoding="utf-8") as f:
+            return f.read()
+    except OSError as e:
+        logger.warning(f"[Wiki] {candidate} 읽기 실패: {e}")
+        return None
 
 
 def search_wiki(query: str, max_pages: int = 3, max_chars_per_page: int = 800) -> List[Dict[str, Any]]:

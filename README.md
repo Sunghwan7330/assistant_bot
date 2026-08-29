@@ -46,6 +46,9 @@
 12. **LLM 프로바이더 선택 (Gemini / Claude)**
     * `LLM_PROVIDER` 환경변수 하나로 Google Gemini와 Claude API(`llm_providers.py`) 사이를 전환합니다. `process_user_message`/`evaluate_proactive_checkin`/`generate_daily_note_markdown` 등 나머지 코드는 어느 쪽을 쓰는지 몰라도 되게 분리돼 있습니다.
 
+13. **필요할 때만 실제로 과거 기록을 열어보는 멀티턴 tool use (`bot_tools.py`)**
+    * "8월 15일 일기 알려줘" 같은 요청엔 `read_daily_note`/`read_wiki_page` 도구를 LLM이 직접 호출해서 실제 파일을 읽고 답합니다. 도구가 필요 없는 평범한 메시지는 지금까지처럼 한 번의 호출로 끝나서 속도/비용 변화가 없고, Gemini/Claude 양쪽 다 동일한 도구 스펙을 공유합니다.
+
 ---
 
 ## 📁 디렉토리 구조 (Directory Structure)
@@ -56,8 +59,9 @@ telegram_assistant_bot/
 ├── database.py           # SQLite 연동 (대화 로그, today_facts, 알림 큐)
 ├── llm_engine.py         # 프롬프트 렌더링, 소급 분석 (provider는 llm_providers에 위임)
 ├── llm_providers.py      # Gemini/Claude 프로바이더 추상화 (LLM_PROVIDER로 전환)
-├── obsidian_writer.py    # 옵시디언 마크다운 일기/raw 로그 저장
-├── wiki_reader.py        # LLM Wiki 읽기 전용 참조 (프로필, 인물/장소 검색)
+├── bot_tools.py          # Gemini/Claude 공용 tool 스펙 + 실행 디스패처 (read_daily_note, read_wiki_page)
+├── obsidian_writer.py    # 옵시디언 마크다운 일기/raw 로그 저장 + read_daily_note
+├── wiki_reader.py        # LLM Wiki 읽기 전용 참조 (프로필, 인물/장소 검색, read_wiki_page)
 ├── scheduler.py          # APScheduler 기반 정기 체크포인트 및 자정 일기 트리거
 ├── bot.py                # 텔레그램 봇 이벤트 핸들러 및 에러 처리
 ├── logger.py             # 일간 회전 로깅 및 텔레그램 에러 알림 핸들러
@@ -72,10 +76,12 @@ telegram_assistant_bot/
 ├── tests/                # 유닛 테스트 (pytest)
 │   ├── conftest.py       # 테스트용 임시 경로 격리, DB 초기화/정리 fixture
 │   ├── test_bot.py
+│   ├── test_bot_tools.py
 │   ├── test_config.py
 │   ├── test_database.py
 │   ├── test_llm_engine.py
 │   ├── test_llm_providers.py
+│   ├── test_obsidian_writer.py
 │   ├── test_scheduler.py
 │   └── test_wiki_reader.py
 ├── pytest.ini            # pytest 설정

@@ -53,8 +53,10 @@ def test_process_user_message_without_api_key_returns_safe_fallback():
 
 
 class _FakeProvider:
-    """generate_text 호출 시 미리 정해둔 텍스트를 그대로 돌려주는 가짜 provider.
-    llm_engine이 실제로 보낸 prompt/json_mode를 기록해서 검증에 쓸 수 있다."""
+    """generate_text/generate_with_tools 호출 시 미리 정해둔 텍스트를 그대로
+    돌려주는 가짜 provider (툴을 전혀 안 쓰는, 즉 대부분의 평범한 메시지에
+    해당하는 경우를 흉내낸다). llm_engine이 실제로 보낸 prompt/json_mode/tools를
+    기록해서 검증에 쓸 수 있다."""
 
     available = True
 
@@ -62,10 +64,16 @@ class _FakeProvider:
         self.response_text = response_text
         self.last_prompt = None
         self.last_json_mode = None
+        self.last_tools = None
 
     def generate_text(self, prompt, json_mode=False):
         self.last_prompt = prompt
         self.last_json_mode = json_mode
+        return self.response_text
+
+    def generate_with_tools(self, prompt, tools, tool_executor, max_rounds=3):
+        self.last_prompt = prompt
+        self.last_tools = tools
         return self.response_text
 
 
@@ -89,7 +97,8 @@ def test_process_user_message_returns_parsed_json_on_success(monkeypatch):
         "extracted_facts": ["아침 산책함"],
         "reminder_intent": None,
     }
-    assert fake_provider.last_json_mode is True  # JSON 강제 모드로 호출했는지
+    tool_names = {t["name"] for t in fake_provider.last_tools}
+    assert {"read_daily_note", "read_wiki_page"} <= tool_names  # 툴이 실제로 전달됐는지
 
 
 def test_process_user_message_defaults_target_date_when_llm_omits_it(monkeypatch):
@@ -146,6 +155,38 @@ def test_process_user_message_injects_matched_wiki_pages_into_prompt(monkeypatch
 
     assert "정승구" in fake_provider.last_prompt
     assert "2021-12 결혼" in fake_provider.last_prompt
+
+
+def test_process_user_message_passes_working_tool_executor(monkeypatch, tmp_path):
+    # generate_with_tools에 실제로 동작하는 tool_executor가 전달되는지 확인한다
+    # (bot_tools.execute_tool -> obsidian_writer.read_daily_note까지 실제 파일 I/O로).
+    import os
+    from config import OBSIDIAN_VAULT_PATH
+
+    daily_notes_dir = os.path.join(OBSIDIAN_VAULT_PATH, "Daily Notes")
+    os.makedirs(daily_notes_dir, exist_ok=True)
+    with open(os.path.join(daily_notes_dir, "2026-08-15.md"), "w", encoding="utf-8") as f:
+        f.write("# 2026-08-15 일과 기록\n- 본가에서 가족들과 시간을 보냄")
+
+    captured = {}
+
+    class _ToolCallingProvider:
+        available = True
+
+        def generate_with_tools(self, prompt, tools, tool_executor, max_rounds=3):
+            captured["result"] = tool_executor("read_daily_note", {"date": "2026-08-15"})
+            return '{"response_text": "확인했어요", "extracted_facts": [], "reminder_intent": null}'
+
+    monkeypatch.setattr(llm_engine, "provider", _ToolCallingProvider())
+
+    process_user_message(
+        user_text="8월 15일 일기 알려줘",
+        chat_history=[],
+        today_facts=[],
+        date_str="2026-08-19",
+    )
+
+    assert "본가에서 가족들과 시간을 보냄" in captured["result"]
 
 
 def test_evaluate_proactive_checkin_includes_schedule_context_in_prompt(monkeypatch):
