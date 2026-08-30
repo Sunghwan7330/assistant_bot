@@ -6,6 +6,16 @@ from config import OBSIDIAN_VAULT_PATH
 
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
+
+def is_valid_date_str(date_str: str) -> bool:
+    """
+    YYYY-MM-DD 형식인지 검사한다. save_daily_note/read_daily_note 내부 검증과
+    동일 기준을 쓰는 공개 헬퍼 — target_date처럼 LLM이 만들어내 형식이 보장되지
+    않는 날짜 문자열을 파일 경로에 쓰기 전에 호출자(bot.py)가 미리 걸러낼 수
+    있게 노출한다.
+    """
+    return bool(_DATE_RE.match(date_str))
+
 def save_raw_chat_log(date_str: str, sender: str, text: str) -> None:
     """
     Appends raw conversation messages to Vault/raw/YYYY-MM-DD.md in real-time.
@@ -26,7 +36,13 @@ def save_raw_chat_log(date_str: str, sender: str, text: str) -> None:
 def save_daily_note(date_str: str, markdown_content: str) -> str:
     """
     Saves the generated markdown string to Vault/Daily Notes/YYYY-MM-DD.md.
+    date_str는 파일 경로에 그대로 쓰이므로 read_daily_note와 동일하게 형식을
+    검증한다 — bot.py의 소급 일기 갱신 경로는 LLM이 만들어낸 target_date를
+    그대로 넘기므로, 여기서 막지 않으면 Daily Notes 밖에 파일이 쓰일 수 있다.
     """
+    if not is_valid_date_str(date_str):
+        raise ValueError(f"날짜 형식이 올바르지 않습니다 (YYYY-MM-DD 필요): {date_str}")
+
     daily_notes_dir = os.path.join(OBSIDIAN_VAULT_PATH, "Daily Notes")
     os.makedirs(daily_notes_dir, exist_ok=True)
     
@@ -44,7 +60,7 @@ def read_daily_note(date_str: str) -> Optional[str]:
     차원에서도 바로 거부). 파일이 없으면 None — "그 날짜엔 일기가 없다"와
     "형식이 잘못됐다"를 호출자가 구분할 수 있게 예외 대신 None을 쓴다.
     """
-    if not _DATE_RE.match(date_str):
+    if not is_valid_date_str(date_str):
         raise ValueError(f"날짜 형식이 올바르지 않습니다 (YYYY-MM-DD 필요): {date_str}")
 
     file_path = os.path.join(OBSIDIAN_VAULT_PATH, "Daily Notes", f"{date_str}.md")
