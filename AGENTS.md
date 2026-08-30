@@ -47,7 +47,12 @@ Message flow (`bot.py:handle_message`):
 5. `llm_engine.generate_daily_note_markdown()` does the real synthesis per `prompts/daily_note.md`
    (YAML frontmatter, time-of-day sections, `[[wikilinks]]`). On a transient provider failure it
    retries with 5s/15s backoff (3 attempts total) before falling back to a bare fact list — added
-   after two consecutive midnight runs hit Gemini `503` and silently produced degraded notes.
+   after two consecutive midnight runs hit Gemini `503` and silently produced degraded notes. It's
+   `async def`: the retry wait is `await asyncio.sleep(...)` and the (synchronous) provider call
+   itself runs via `asyncio.to_thread(...)`, so neither the normal call nor a multi-attempt retry
+   blocks the bot's single asyncio event loop — a plain `time.sleep()` here used to stall message
+   handling and other scheduler jobs for up to 20s. All three call sites (`bot.py` x2,
+   `scheduler.py`) are already inside `async def` functions, so they just `await` it.
 6. `obsidian_writer.save_daily_note()` overwrites `Vault/Daily Notes/YYYY-MM-DD.md`.
 
 Things a fresh read of the individual files won't make obvious:
@@ -137,7 +142,10 @@ Things a fresh read of the individual files won't make obvious:
   needed. To test the actual generation path, monkeypatch `llm_engine.provider` with a fake object
   implementing `.available`/`.generate_text` (see `_FlakyProvider` in `tests/test_llm_engine.py`) or
   `.generate_with_tools` (see `_FakeProvider`/`_ToolCallingProvider` in the same file) and
-  monkeypatch `llm_engine.time.sleep` to skip real retry delays. `tests/test_llm_providers.py`
+  monkeypatch `llm_engine.asyncio.sleep` (an async no-op) to skip real retry delays —
+  `generate_daily_note_markdown` is `async def`, so its retry tests are `async def test_...` too
+  (`pytest.ini` sets `asyncio_mode = auto`, no decorator needed) and call it with `await`.
+  `tests/test_llm_providers.py`
   covers `get_provider()`'s branching, each provider's `.available` logic, and each provider's
   `generate_with_tools` tool-call loop directly — by constructing the provider with
   `GeminiProvider.__new__(GeminiProvider)` (skips `__init__`, so no real API key needed) and

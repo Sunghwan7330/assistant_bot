@@ -211,6 +211,11 @@ def test_evaluate_proactive_checkin_includes_schedule_context_in_prompt(monkeypa
     assert "친구 모임" in fake_provider.last_prompt
 
 
+async def _no_op_async_sleep(seconds):
+    """generate_daily_note_markdown이 재시도 사이에 await하는 asyncio.sleep을 대체 — 실제로 기다리지 않는다."""
+    return None
+
+
 class _FlakyProvider:
     """지정한 횟수만큼 실패한 뒤 성공하는 가짜 provider."""
 
@@ -228,23 +233,23 @@ class _FlakyProvider:
         return self.success_text
 
 
-def test_generate_daily_note_markdown_retries_then_succeeds(monkeypatch):
+async def test_generate_daily_note_markdown_retries_then_succeeds(monkeypatch):
     fake_provider = _FlakyProvider(fail_times=2, success_text="# 합성된 일기")
     monkeypatch.setattr(llm_engine, "provider", fake_provider)
-    monkeypatch.setattr(llm_engine.time, "sleep", lambda seconds: None)  # 재시도 대기 스킵
+    monkeypatch.setattr(llm_engine.asyncio, "sleep", _no_op_async_sleep)  # 재시도 대기 스킵
 
-    result = generate_daily_note_markdown("2026-08-19", ["사실1"], [])
+    result = await generate_daily_note_markdown("2026-08-19", ["사실1"], [])
 
     assert result == "# 합성된 일기"
     assert fake_provider.calls == 3  # 실패 2회 + 성공 1회
 
 
-def test_generate_daily_note_markdown_falls_back_after_all_retries_fail(monkeypatch):
+async def test_generate_daily_note_markdown_falls_back_after_all_retries_fail(monkeypatch):
     fake_provider = _FlakyProvider(fail_times=99)
     monkeypatch.setattr(llm_engine, "provider", fake_provider)
-    monkeypatch.setattr(llm_engine.time, "sleep", lambda seconds: None)
+    monkeypatch.setattr(llm_engine.asyncio, "sleep", _no_op_async_sleep)
 
-    result = generate_daily_note_markdown("2026-08-19", ["사실1", "사실2"], [])
+    result = await generate_daily_note_markdown("2026-08-19", ["사실1", "사실2"], [])
 
     assert result == "# 2026-08-19 일과 기록\n\n## 수집된 정보\n- 사실1\n- 사실2"
     assert fake_provider.calls == 3  # 총 3회 시도 후 폴백

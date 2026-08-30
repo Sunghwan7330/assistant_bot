@@ -1,5 +1,5 @@
+import asyncio
 import json
-import time
 from datetime import datetime
 from typing import Dict, Any, List
 
@@ -124,13 +124,17 @@ def evaluate_proactive_checkin(
         logger.error(f"[Proactive Checkin LLM Error]: {e}")
         return {"should_send": False, "message_to_send": ""}
 
-def generate_daily_note_markdown(
+async def generate_daily_note_markdown(
     date_str: str,
     today_facts: List[str],
     chat_history: List[Dict[str, Any]]
 ) -> str:
     """
     Synthesizes a structured Obsidian Daily Note in Markdown using prompts/daily_note.md.
+    async인 이유: 재시도 대기(time.sleep)가 봇의 유일한 asyncio 이벤트 루프를 최대
+    20초간 통째로 멈춰 세우던 문제 때문 — asyncio.sleep으로 바꾸고, 동기 SDK 호출인
+    provider.generate_text() 자체도 asyncio.to_thread로 별도 스레드에 위임해 호출자
+    (bot.py/scheduler.py, 둘 다 이미 async 함수)가 await하는 동안 루프가 막히지 않게 한다.
     """
     if not provider.available:
         return f"# {date_str} 일과 기록\n\n## 수집된 정보\n" + "\n".join([f"- {f}" for f in today_facts])
@@ -155,7 +159,7 @@ def generate_daily_note_markdown(
     last_error = None
     for attempt in range(len(retry_delays) + 1):
         try:
-            text = provider.generate_text(prompt).strip()
+            text = (await asyncio.to_thread(provider.generate_text, prompt)).strip()
             if text.startswith("```markdown"):
                 text = text[11:]
             elif text.startswith("```"):
@@ -167,7 +171,7 @@ def generate_daily_note_markdown(
             last_error = e
             if attempt < len(retry_delays):
                 logger.warning(f"[Daily Note LLM Error] (재시도 {attempt + 1}/{len(retry_delays)}, {retry_delays[attempt]}초 후): {e}")
-                time.sleep(retry_delays[attempt])
+                await asyncio.sleep(retry_delays[attempt])
 
     logger.error(f"[Daily Note LLM Error]: 재시도 모두 실패, 폴백 사용. 마지막 에러: {last_error}")
     return f"# {date_str} 일과 기록\n\n## 수집된 정보\n" + "\n".join([f"- {f}" for f in today_facts])
