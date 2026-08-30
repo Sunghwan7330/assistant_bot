@@ -1,6 +1,6 @@
 from datetime import datetime
 from telegram import Update
-from telegram.error import NetworkError, TimedOut
+from telegram.error import BadRequest, NetworkError, TimedOut
 from telegram.ext import (
     Application,
     CommandHandler,
@@ -20,7 +20,7 @@ from database import (
     get_today_chat_logs
 )
 from llm_engine import process_user_message, generate_daily_note_markdown
-from obsidian_writer import save_daily_note, save_raw_chat_log
+from obsidian_writer import save_daily_note, save_raw_chat_log, is_valid_date_str
 from scheduler import init_scheduler, set_target_chat_id, get_target_chat_id
 from logger import logger, notify_error
 
@@ -29,6 +29,24 @@ async def is_user_allowed(update: Update) -> bool:
         return True
     user_id = str(update.effective_user.id)
     return user_id == str(ALLOWED_TELEGRAM_USER_ID)
+
+TELEGRAM_SAFE_CHUNK_LEN = 4000  # 실제 한도(4096)보다 여유를 둔 분할 기준
+
+async def reply_safely(message, text: str, parse_mode: str = "Markdown"):
+    """
+    handle_message의 마지막 응답 전송이 그동안 그냥 reply_text(parse_mode="Markdown")
+    한 줄이었던 탓에 두 가지로 죽을 수 있었다: (1) 4096자 길이 한도 초과, (2) LLM/사용자
+    텍스트에 섞인 Markdown 특수문자로 인한 파싱 실패(BadRequest) — 둘 다 handle_message의
+    바깥 try/except에 잡혀 그 턴의 봇 응답이 사용자에게 통째로 전달되지 않는 결과로
+    이어졌다. 여기서 길이를 나눠 보내고, 파싱 실패 시 평문으로 재시도해 응답 유실을 막는다.
+    """
+    chunks = [text[i:i + TELEGRAM_SAFE_CHUNK_LEN] for i in range(0, len(text), TELEGRAM_SAFE_CHUNK_LEN)] or [text]
+    for chunk in chunks:
+        try:
+            await message.reply_text(chunk, parse_mode=parse_mode)
+        except BadRequest as e:
+            logger.warning(f"[Markdown 파싱 실패, 평문으로 재전송]: {e}")
+            await message.reply_text(chunk)
 
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     try:
@@ -131,6 +149,9 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         result = process_user_message(user_text, recent_history, today_facts, today_date_str)
         bot_response = result.get("response_text", "감사합니다. 기록해 드릴게요!")
         target_date = result.get("target_date", today_date_str)
+        if not is_valid_date_str(target_date):
+            logger.warning(f"[target_date invalid] LLM이 잘못된 형식의 target_date를 반환함: {target_date!r} — 오늘 날짜로 대체")
+            target_date = today_date_str
         extracted_facts = result.get("extracted_facts", [])
         reminder_intent = result.get("reminder_intent")
         
@@ -164,7 +185,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         # 6. Save bot message & reply to Telegram
         save_chat_message("bot", bot_response)
         save_raw_chat_log(today_date_str, "bot", bot_response)
-        await update.message.reply_text(bot_response, parse_mode="Markdown")
+        await reply_safely(update.message, bot_response)
     except Exception as e:
         await notify_error(context.application, update.effective_chat.id, f"Handle message error: {e}")
 
