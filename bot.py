@@ -114,7 +114,7 @@ async def make_daily_note_command(update: Update, context: ContextTypes.DEFAULT_
         
         await update.message.reply_text("✍️ 오늘 일기를 옵시디언 문서로 합성 중입니다...")
         
-        markdown_content = generate_daily_note_markdown(date_str, today_facts, chat_logs)
+        markdown_content = await generate_daily_note_markdown(date_str, today_facts, chat_logs)
         file_path = save_daily_note(date_str, markdown_content)
         
         reply_msg = f"✅ **일기 작성 완결 및 옵시디언 저장 완료!**\n저장 경로: `{file_path}`\n\n---\n{markdown_content}"
@@ -157,11 +157,14 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         
         # 4. Save extracted facts to target_date
         past_note_updated = False
-        target_facts = get_today_facts(target_date) if target_date != today_date_str else today_facts
-        
+        # 리스트를 복사해서 쓴다 — 원본(today_facts)을 그대로 참조하면 아래에서
+        # append할 때 호출자가 넘긴 today_facts까지 같이 바뀌어버린다.
+        target_facts = list(get_today_facts(target_date)) if target_date != today_date_str else list(today_facts)
+
         for fact in extracted_facts:
             if fact and fact not in target_facts:
                 save_today_fact(target_date, fact)
+                target_facts.append(fact)  # 같은 턴 안에서 겹치는 fact가 또 나와도 중복 저장되지 않도록 갱신
                 logger.info(f"[Fact Extracted for {target_date}]: {fact}")
                 if target_date != today_date_str:
                     past_note_updated = True
@@ -170,7 +173,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if past_note_updated:
             updated_facts = get_today_facts(target_date)
             past_chat_logs = get_today_chat_logs(target_date)
-            past_md = generate_daily_note_markdown(target_date, updated_facts, past_chat_logs)
+            past_md = await generate_daily_note_markdown(target_date, updated_facts, past_chat_logs)
             save_daily_note(target_date, past_md)
             bot_response += f"\n\n📅 **[{target_date} 과거 일기 업데이트]** 수집된 내용이 해당 날짜 일기에 소급 반영되었습니다."
 

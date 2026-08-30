@@ -123,7 +123,7 @@ async def run_midnight_daily_note_job():
             logger.info(f"[Midnight Job]: No facts or logs for {date_str}. Skipping.")
             return
             
-        markdown_content = generate_daily_note_markdown(date_str, today_facts, chat_logs)
+        markdown_content = await generate_daily_note_markdown(date_str, today_facts, chat_logs)
         file_path = save_daily_note(date_str, markdown_content)
         logger.info(f"[Midnight Job]: Daily Note generated and saved to {file_path}")
         
