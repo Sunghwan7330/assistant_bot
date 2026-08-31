@@ -91,12 +91,16 @@ def read_wiki_page(relative_path: str) -> Optional[str]:
         return None
 
 
-def search_wiki(query: str, max_pages: int = 5, max_chars_per_page: int = 800) -> List[Dict[str, Any]]:
+def search_wiki(query: str, max_pages: int = 10, max_chars_per_page: int = 800) -> List[Dict[str, Any]]:
     """
     query 문자열에 파일명이 포함되는 wiki 페이지를 찾아 반환한다.
-    max_pages 기본값은 5 — 위키에 이미 4인 규모의 친구 그룹처럼 한 메시지에서
-    같이 언급될 수 있는 인물 그룹이 있어서, 3이면 glob 순서에 따라 그중 하나가
-    비결정적으로 잘려나갈 수 있었다.
+    max_pages 기본값은 10 — 위키에 이미 7인 규모의 회사 동료 그룹처럼 한
+    메시지에서 같이 언급될 수 있는 인물 그룹이 있어서, 더 작은 값이면 glob
+    순서(파일시스템 의존)에 따라 그중 일부가 비결정적으로 잘려나갈 수 있다.
+    페이지당 max_chars_per_page로 이미 잘라 넣으므로 이 정도로 올려도
+    프롬프트 크기 부담은 크지 않다. 그래도 다 못 담는 경우를 대비한 진짜
+    안전망은 프롬프트 쪽 지시(process_message.md) — 컨텍스트에 없는 대상은
+    LLM이 read_wiki_page 도구로 직접 보충하도록 한다.
     """
     if not query or not os.path.isdir(WIKI_DIR):
         return []
