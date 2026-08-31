@@ -41,7 +41,10 @@ TOOL_SPECS = [
         "description": (
             "LLM Wiki의 특정 페이지를 읽는다. 사용자 메시지에 그대로 등장하지 않는 "
             "이름(별명 등)이나, 위키 카테고리/구조 자체에 대한 질문에 쓴다. 경로는 "
-            "위키 루트 기준 상대경로다 (예: people/정승구.md, index.md)."
+            "위키 루트 기준 상대경로다 (예: people/정승구.md, index.md). "
+            "정확한 경로를 모르면 짐작해서 바로 부르지 말고, 먼저 index.md를 읽어 "
+            "전체 카테고리(people/places/work/health/goals/reflections/schedule)와 "
+            "페이지 목록을 확인한 뒤 원하는 페이지를 다시 읽어라."
         ),
         "parameters": {
             "type": "object",
