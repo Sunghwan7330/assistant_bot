@@ -91,9 +91,12 @@ def read_wiki_page(relative_path: str) -> Optional[str]:
         return None
 
 
-def search_wiki(query: str, max_pages: int = 3, max_chars_per_page: int = 800) -> List[Dict[str, Any]]:
+def search_wiki(query: str, max_pages: int = 5, max_chars_per_page: int = 800) -> List[Dict[str, Any]]:
     """
     query 문자열에 파일명이 포함되는 wiki 페이지를 찾아 반환한다.
+    max_pages 기본값은 5 — 위키에 이미 4인 규모의 친구 그룹처럼 한 메시지에서
+    같이 언급될 수 있는 인물 그룹이 있어서, 3이면 glob 순서에 따라 그중 하나가
+    비결정적으로 잘려나갈 수 있었다.
     """
     if not query or not os.path.isdir(WIKI_DIR):
         return []
