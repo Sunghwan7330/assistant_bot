@@ -100,7 +100,7 @@ async def run_proactive_checkin_job(topic: str):
         today_facts = get_today_facts(date_str)
         recent_logs = get_recent_chat_logs(limit=10)
         
-        res = evaluate_proactive_checkin(topic, today_facts, recent_logs)
+        res = await evaluate_proactive_checkin(topic, today_facts, recent_logs)
         if res.get("should_send") and res.get("message_to_send"):
             msg = res["message_to_send"]
             save_chat_message("bot", msg)

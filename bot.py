@@ -163,7 +163,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         recent_history = get_recent_chat_logs(limit=12)
         
         # 3. LLM Process
-        result = process_user_message(user_text, recent_history, today_facts, today_date_str)
+        result = await process_user_message(user_text, recent_history, today_facts, today_date_str)
         bot_response = result.get("response_text", "감사합니다. 기록해 드릴게요!")
         target_date = result.get("target_date", today_date_str)
         if not is_valid_date_str(target_date):
