@@ -61,7 +61,7 @@ class _FakeContext:
 async def test_handle_message_saves_new_fact_and_replies(monkeypatch):
     monkeypatch.setattr(bot, "ALLOWED_TELEGRAM_USER_ID", "")  # 아무나 허용
 
-    def fake_process(user_text, chat_history, today_facts, date_str):
+    async def fake_process(user_text, chat_history, today_facts, date_str):
         return {
             "response_text": "잘 기록했어요!",
             "target_date": date_str,
@@ -84,7 +84,7 @@ async def test_handle_message_saves_new_fact_and_replies(monkeypatch):
 async def test_handle_message_does_not_duplicate_already_known_fact(monkeypatch):
     monkeypatch.setattr(bot, "ALLOWED_TELEGRAM_USER_ID", "")
 
-    def fake_process(user_text, chat_history, today_facts, date_str):
+    async def fake_process(user_text, chat_history, today_facts, date_str):
         # LLM이 이미 알고 있는 사실을 그대로 다시 돌려주는 상황을 흉내낸다.
         return {
             "response_text": "네",
@@ -105,7 +105,7 @@ async def test_handle_message_does_not_duplicate_already_known_fact(monkeypatch)
 async def test_handle_message_updates_past_daily_note_retroactively(monkeypatch):
     monkeypatch.setattr(bot, "ALLOWED_TELEGRAM_USER_ID", "")
 
-    def fake_process(user_text, chat_history, today_facts, date_str):
+    async def fake_process(user_text, chat_history, today_facts, date_str):
         return {
             "response_text": "기록했어요",
             "target_date": "2026-08-10",
@@ -135,7 +135,7 @@ async def test_handle_message_updates_past_daily_note_retroactively(monkeypatch)
 async def test_handle_message_schedules_reminder(monkeypatch):
     monkeypatch.setattr(bot, "ALLOWED_TELEGRAM_USER_ID", "")
 
-    def fake_process(user_text, chat_history, today_facts, date_str):
+    async def fake_process(user_text, chat_history, today_facts, date_str):
         return {
             "response_text": "알겠습니다",
             "target_date": date_str,
@@ -161,7 +161,7 @@ async def test_handle_message_ignores_disallowed_user(monkeypatch):
 
     called = False
 
-    def fake_process(*args, **kwargs):
+    async def fake_process(*args, **kwargs):
         nonlocal called
         called = True
         return {}
@@ -180,7 +180,7 @@ async def test_handle_message_ignores_disallowed_user(monkeypatch):
 async def test_handle_message_recovers_from_processing_exception(monkeypatch):
     monkeypatch.setattr(bot, "ALLOWED_TELEGRAM_USER_ID", "")
 
-    def fake_process(*args, **kwargs):
+    async def fake_process(*args, **kwargs):
         raise RuntimeError("provider 폭발")
 
     monkeypatch.setattr(bot, "process_user_message", fake_process)

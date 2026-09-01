@@ -8,6 +8,11 @@ from llm_engine import (
 )
 
 
+async def _no_op_async_sleep(seconds):
+    """재시도 사이에 await하는 asyncio.sleep을 대체 — 실제로 기다리지 않는다."""
+    return None
+
+
 def test_clean_json_text_strips_json_fence():
     raw = '```json\n{"a": 1}\n```'
     assert clean_json_text(raw) == '{"a": 1}'
@@ -35,11 +40,11 @@ def test_render_template_leaves_unmatched_placeholder_untouched():
     assert result == "값 / {unknown}"
 
 
-def test_process_user_message_without_api_key_returns_safe_fallback():
+async def test_process_user_message_without_api_key_returns_safe_fallback():
     # conftest에서 GEMINI_API_KEY/ANTHROPIC_API_KEY를 둘 다 비워둬서
     # llm_engine.provider.available은 False다. 이 경우 실제 API를 호출하지
     # 않고 안내 메시지로 안전하게 폴백해야 한다.
-    result = process_user_message(
+    result = await process_user_message(
         user_text="테스트",
         chat_history=[],
         today_facts=[],
@@ -77,14 +82,14 @@ class _FakeProvider:
         return self.response_text
 
 
-def test_process_user_message_returns_parsed_json_on_success(monkeypatch):
+async def test_process_user_message_returns_parsed_json_on_success(monkeypatch):
     fake_provider = _FakeProvider(
         '{"response_text": "안녕하세요!", "target_date": "2026-08-19", '
         '"extracted_facts": ["아침 산책함"], "reminder_intent": null}'
     )
     monkeypatch.setattr(llm_engine, "provider", fake_provider)
 
-    result = process_user_message(
+    result = await process_user_message(
         user_text="아침에 산책했어요",
         chat_history=[],
         today_facts=[],
@@ -101,13 +106,13 @@ def test_process_user_message_returns_parsed_json_on_success(monkeypatch):
     assert {"read_daily_note", "read_wiki_page"} <= tool_names  # 툴이 실제로 전달됐는지
 
 
-def test_process_user_message_defaults_target_date_when_llm_omits_it(monkeypatch):
+async def test_process_user_message_defaults_target_date_when_llm_omits_it(monkeypatch):
     fake_provider = _FakeProvider(
         '{"response_text": "네!", "extracted_facts": [], "reminder_intent": null}'
     )
     monkeypatch.setattr(llm_engine, "provider", fake_provider)
 
-    result = process_user_message(
+    result = await process_user_message(
         user_text="ㅇㅇ",
         chat_history=[],
         today_facts=[],
@@ -117,11 +122,12 @@ def test_process_user_message_defaults_target_date_when_llm_omits_it(monkeypatch
     assert result["target_date"] == "2026-08-19"
 
 
-def test_process_user_message_falls_back_on_malformed_json(monkeypatch):
+async def test_process_user_message_falls_back_on_malformed_json(monkeypatch):
     fake_provider = _FakeProvider("이건 JSON이 아닙니다")
     monkeypatch.setattr(llm_engine, "provider", fake_provider)
+    monkeypatch.setattr(llm_engine.asyncio, "sleep", _no_op_async_sleep)  # 재시도 1회 대기 스킵
 
-    result = process_user_message(
+    result = await process_user_message(
         user_text="테스트",
         chat_history=[],
         today_facts=[],
@@ -133,7 +139,7 @@ def test_process_user_message_falls_back_on_malformed_json(monkeypatch):
     assert result["extracted_facts"] == []
 
 
-def test_process_user_message_injects_matched_wiki_pages_into_prompt(monkeypatch):
+async def test_process_user_message_injects_matched_wiki_pages_into_prompt(monkeypatch):
     # wiki_reader.search_wiki 자체는 tests/test_wiki_reader.py에서 따로 검증하니,
     # 여기서는 llm_engine이 그 결과를 실제로 프롬프트에 꽂아 넣는지만 확인한다.
     monkeypatch.setattr(
@@ -146,7 +152,7 @@ def test_process_user_message_injects_matched_wiki_pages_into_prompt(monkeypatch
     )
     monkeypatch.setattr(llm_engine, "provider", fake_provider)
 
-    process_user_message(
+    await process_user_message(
         user_text="정승구 잘 지내?",
         chat_history=[],
         today_facts=[],
@@ -157,7 +163,28 @@ def test_process_user_message_injects_matched_wiki_pages_into_prompt(monkeypatch
     assert "2021-12 결혼" in fake_provider.last_prompt
 
 
-def test_process_user_message_passes_working_tool_executor(monkeypatch, tmp_path):
+async def test_process_user_message_retries_once_then_succeeds(monkeypatch):
+    # generate_with_tools를 쓰는 _FlakyToolProvider로 503 등 일시적 실패 후
+    # 재시도(1회, 3초 후)해서 성공하는 경로를 검증한다.
+    fake_provider = _FlakyToolProvider(
+        fail_times=1,
+        success_text='{"response_text": "안녕하세요!", "extracted_facts": [], "reminder_intent": null}',
+    )
+    monkeypatch.setattr(llm_engine, "provider", fake_provider)
+    monkeypatch.setattr(llm_engine.asyncio, "sleep", _no_op_async_sleep)
+
+    result = await process_user_message(
+        user_text="테스트",
+        chat_history=[],
+        today_facts=[],
+        date_str="2026-08-19",
+    )
+
+    assert result["response_text"] == "안녕하세요!"
+    assert fake_provider.calls == 2  # 실패 1회 + 성공 1회
+
+
+async def test_process_user_message_passes_working_tool_executor(monkeypatch, tmp_path):
     # generate_with_tools에 실제로 동작하는 tool_executor가 전달되는지 확인한다
     # (bot_tools.execute_tool -> obsidian_writer.read_daily_note까지 실제 파일 I/O로).
     import os
@@ -179,7 +206,7 @@ def test_process_user_message_passes_working_tool_executor(monkeypatch, tmp_path
 
     monkeypatch.setattr(llm_engine, "provider", _ToolCallingProvider())
 
-    process_user_message(
+    await process_user_message(
         user_text="8월 15일 일기 알려줘",
         chat_history=[],
         today_facts=[],
@@ -189,7 +216,7 @@ def test_process_user_message_passes_working_tool_executor(monkeypatch, tmp_path
     assert "본가에서 가족들과 시간을 보냄" in captured["result"]
 
 
-def test_evaluate_proactive_checkin_includes_schedule_context_in_prompt(monkeypatch):
+async def test_evaluate_proactive_checkin_includes_schedule_context_in_prompt(monkeypatch):
     monkeypatch.setattr(
         llm_engine,
         "get_schedule_context",
@@ -200,7 +227,7 @@ def test_evaluate_proactive_checkin_includes_schedule_context_in_prompt(monkeypa
     )
     monkeypatch.setattr(llm_engine, "provider", fake_provider)
 
-    result = evaluate_proactive_checkin(
+    result = await evaluate_proactive_checkin(
         checkin_topic="퇴근 및 저녁 일정 확인",
         today_facts=[],
         chat_history=[],
@@ -211,9 +238,39 @@ def test_evaluate_proactive_checkin_includes_schedule_context_in_prompt(monkeypa
     assert "친구 모임" in fake_provider.last_prompt
 
 
-async def _no_op_async_sleep(seconds):
-    """generate_daily_note_markdown이 재시도 사이에 await하는 asyncio.sleep을 대체 — 실제로 기다리지 않는다."""
-    return None
+async def test_evaluate_proactive_checkin_retries_then_succeeds(monkeypatch):
+    fake_provider = _FlakyProvider(
+        fail_times=2,
+        success_text='{"should_send": true, "message_to_send": "저녁 뭐 드셨어요?"}',
+    )
+    monkeypatch.setattr(llm_engine, "provider", fake_provider)
+    monkeypatch.setattr(llm_engine.asyncio, "sleep", _no_op_async_sleep)
+
+    result = await evaluate_proactive_checkin(
+        checkin_topic="퇴근 및 저녁 일정 확인",
+        today_facts=[],
+        chat_history=[],
+    )
+
+    assert result == {"should_send": True, "message_to_send": "저녁 뭐 드셨어요?"}
+    assert fake_provider.calls == 3  # 실패 2회 + 성공 1회 (daily_note와 동일 백오프 횟수)
+
+
+class _FlakyToolProvider:
+    """generate_with_tools 버전의 _FlakyProvider — 지정 횟수만큼 실패한 뒤 성공한다."""
+
+    available = True
+
+    def __init__(self, fail_times, success_text):
+        self.fail_times = fail_times
+        self.success_text = success_text
+        self.calls = 0
+
+    def generate_with_tools(self, prompt, tools, tool_executor, max_rounds=3):
+        self.calls += 1
+        if self.calls <= self.fail_times:
+            raise RuntimeError("503 UNAVAILABLE")
+        return self.success_text
 
 
 class _FlakyProvider:
