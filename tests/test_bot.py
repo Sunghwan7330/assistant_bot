@@ -12,6 +12,7 @@ from unittest.mock import AsyncMock
 import os
 import pytest
 from freezegun import freeze_time
+from telegram.error import BadRequest, NetworkError
 
 import bot
 import config
@@ -190,3 +191,34 @@ async def test_handle_message_recovers_from_processing_exception(monkeypatch):
         await bot.handle_message(update, _FakeContext())
 
     update.message.reply_text.assert_not_awaited()
+
+
+async def test_reply_safely_retries_after_network_error_then_succeeds(monkeypatch):
+    monkeypatch.setattr(bot.asyncio, "sleep", AsyncMock())  # 재시도 대기시간 실제로 기다리지 않음
+    message = _FakeMessage("dummy")
+    message.reply_text = AsyncMock(side_effect=[NetworkError("연결 끊김"), None])
+
+    await bot.reply_safely(message, "안녕하세요")
+
+    assert message.reply_text.await_count == 2
+
+
+async def test_reply_safely_raises_after_exhausting_retries(monkeypatch):
+    monkeypatch.setattr(bot.asyncio, "sleep", AsyncMock())
+    message = _FakeMessage("dummy")
+    message.reply_text = AsyncMock(side_effect=NetworkError("연결 끊김"))
+
+    with pytest.raises(NetworkError):
+        await bot.reply_safely(message, "안녕하세요")
+
+    # 최초 시도 + REPLY_NETWORK_RETRIES회 재시도 모두 소진했는지 확인
+    assert message.reply_text.await_count == bot.REPLY_NETWORK_RETRIES + 1
+
+
+async def test_reply_safely_falls_back_to_plain_text_on_markdown_parse_failure():
+    message = _FakeMessage("dummy")
+    message.reply_text = AsyncMock(side_effect=[BadRequest("파싱 실패"), None])
+
+    await bot.reply_safely(message, "안녕*하세요")
+
+    assert message.reply_text.await_count == 2

@@ -1,3 +1,4 @@
+import asyncio
 from datetime import datetime
 from telegram import Update
 from telegram.error import BadRequest, NetworkError, TimedOut
@@ -31,22 +32,38 @@ async def is_user_allowed(update: Update) -> bool:
     return user_id == str(ALLOWED_TELEGRAM_USER_ID)
 
 TELEGRAM_SAFE_CHUNK_LEN = 4000  # 실제 한도(4096)보다 여유를 둔 분할 기준
+REPLY_NETWORK_RETRIES = 2       # 네트워크 단절 시 추가 재시도 횟수 (최초 시도 제외)
+REPLY_NETWORK_RETRY_DELAY_SEC = 2
 
 async def reply_safely(message, text: str, parse_mode: str = "Markdown"):
     """
     handle_message의 마지막 응답 전송이 그동안 그냥 reply_text(parse_mode="Markdown")
-    한 줄이었던 탓에 두 가지로 죽을 수 있었다: (1) 4096자 길이 한도 초과, (2) LLM/사용자
-    텍스트에 섞인 Markdown 특수문자로 인한 파싱 실패(BadRequest) — 둘 다 handle_message의
-    바깥 try/except에 잡혀 그 턴의 봇 응답이 사용자에게 통째로 전달되지 않는 결과로
-    이어졌다. 여기서 길이를 나눠 보내고, 파싱 실패 시 평문으로 재시도해 응답 유실을 막는다.
+    한 줄이었던 탓에 세 가지로 죽을 수 있었다: (1) 4096자 길이 한도 초과, (2) LLM/사용자
+    텍스트에 섞인 Markdown 특수문자로 인한 파싱 실패(BadRequest), (3) 일시적 네트워크
+    단절(NetworkError/TimedOut — PTB가 httpx.ConnectError 등을 감싸서 던진다). 셋 다
+    handle_message의 바깥 try/except에 잡혀 그 턴의 봇 응답이 사용자에게 통째로 전달되지
+    않는 결과로 이어졌다(2026-09-04 20:26 실사례: fact는 저장됐지만 응답 전송만 실패).
+    폴링 루프 자체는 PTB가 알아서 재시도하지만 핸들러 안의 개별 reply_text 호출은
+    재시도해주지 않으므로, 여기서 길이를 나눠 보내고 파싱 실패 시 평문으로 재시도하고
+    네트워크 단절 시 짧게 재시도해 응답 유실을 막는다.
     """
     chunks = [text[i:i + TELEGRAM_SAFE_CHUNK_LEN] for i in range(0, len(text), TELEGRAM_SAFE_CHUNK_LEN)] or [text]
     for chunk in chunks:
-        try:
-            await message.reply_text(chunk, parse_mode=parse_mode)
-        except BadRequest as e:
-            logger.warning(f"[Markdown 파싱 실패, 평문으로 재전송]: {e}")
-            await message.reply_text(chunk)
+        for attempt in range(REPLY_NETWORK_RETRIES + 1):
+            try:
+                await message.reply_text(chunk, parse_mode=parse_mode)
+                break
+            except BadRequest as e:
+                logger.warning(f"[Markdown 파싱 실패, 평문으로 재전송]: {e}")
+                await message.reply_text(chunk)
+                break
+            except (NetworkError, TimedOut) as e:
+                if attempt < REPLY_NETWORK_RETRIES:
+                    logger.warning(f"[응답 전송 중 네트워크 오류, {REPLY_NETWORK_RETRY_DELAY_SEC}초 후 재시도 {attempt + 1}/{REPLY_NETWORK_RETRIES}]: {e}")
+                    await asyncio.sleep(REPLY_NETWORK_RETRY_DELAY_SEC)
+                else:
+                    logger.error(f"[응답 전송 재시도 소진, 이번 턴 응답 전달 실패]: {e}")
+                    raise
 
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     try:
