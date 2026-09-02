@@ -14,6 +14,7 @@ from database import (
 )
 from llm_engine import evaluate_proactive_checkin, generate_daily_note_markdown
 from obsidian_writer import save_daily_note, save_raw_chat_log
+from telegram_utils import send_long_message
 from logger import logger, notify_error
 
 scheduler = AsyncIOScheduler()
@@ -128,24 +129,18 @@ async def run_midnight_daily_note_job():
         logger.info(f"[Midnight Job]: Daily Note generated and saved to {file_path}")
         
         if telegram_app and target_chat_id:
-            # Send note directly to Telegram
+            # 자정 일기는 의도적으로 평문(parse_mode=None)으로 보낸다 — LLM이 생성한
+            # 마크다운을 텔레그램 파서에 그대로 태우면 이스케이프 안 된 특수문자로
+            # BadRequest가 날 수 있어서다. 예전엔 4000자 넘으면 [:3900]+"..."로 뒷부분을
+            # 잘라 버렸는데, send_long_message로 바꿔서 내용 손실 없이 여러 메시지로
+            # 나눠 보내고 네트워크 재시도 보호도 같이 받는다 (handle_message의
+            # reply_safely와 동일한 헬퍼).
             header = f"📜 **[{date_str} 옵시디언 일기 완결본]**\n\n"
-            full_msg = header + markdown_content
-            # Split message if exceeds telegram max length (4096)
-            if len(full_msg) > 4000:
-                await telegram_app.bot.send_message(
-                    chat_id=target_chat_id,
-                    text=f"📜 **[{date_str} 일과 마감]** 옵시디언 일기가 저장되었습니다!\n\n`{file_path}`"
-                )
-                await telegram_app.bot.send_message(
-                    chat_id=target_chat_id,
-                    text=markdown_content[:3900] + "..."
-                )
-            else:
-                await telegram_app.bot.send_message(
-                    chat_id=target_chat_id,
-                    text=full_msg
-                )
+
+            async def _send(chunk: str, parse_mode):
+                await telegram_app.bot.send_message(chat_id=target_chat_id, text=chunk, parse_mode=parse_mode)
+
+            await send_long_message(_send, header + markdown_content, parse_mode=None)
     except Exception as e:
         await notify_error(telegram_app, target_chat_id, f"Midnight Daily Note Job Error: {e}")
 
