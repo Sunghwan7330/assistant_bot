@@ -3,7 +3,13 @@ target_chat_id 기본값 로직 회귀 테스트. 재기동 직후 target_chat_i
 남아있어서 능동형 알림/자정 일기 전송이 스킵되던 실제 프로덕션 버그
 (scheduler.py의 _default_target_chat_id 도입 배경)를 다시 잡아내기 위함.
 """
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+from freezegun import freeze_time
+
 import scheduler
+from database import save_today_fact
 
 
 def test_default_target_chat_id_parses_valid_numeric_id(monkeypatch):
@@ -35,3 +41,29 @@ def test_set_and_get_target_chat_id_roundtrip():
         assert scheduler.get_target_chat_id() == 999
     finally:
         scheduler.set_target_chat_id(original)
+
+
+async def test_midnight_job_sends_full_note_without_truncating_or_markdown(monkeypatch):
+    # 예전엔 4000자 넘으면 [:3900]+"..."로 뒷부분을 잘라 버렸다 — send_long_message로
+    # 바꾼 뒤에는 내용 손실 없이 나눠 보내되, 자정 일기는 의도적으로 계속 평문
+    # (parse_mode=None)이어야 한다.
+    save_today_fact("2026-08-18", "테스트 사실")  # today_facts/chat_logs 둘 다 비어있으면 스킵되므로
+
+    long_note = "가" * 5000
+
+    async def fake_generate(date_str, today_facts, chat_logs):
+        return long_note
+
+    monkeypatch.setattr(scheduler, "generate_daily_note_markdown", fake_generate)
+    monkeypatch.setattr(scheduler, "save_daily_note", lambda date_str, content: f"/fake/{date_str}.md")
+
+    fake_bot = AsyncMock()
+    monkeypatch.setattr(scheduler, "telegram_app", SimpleNamespace(bot=fake_bot))
+    monkeypatch.setattr(scheduler, "target_chat_id", 999)
+
+    with freeze_time("2026-08-19 00:00:05"):
+        await scheduler.run_midnight_daily_note_job()
+
+    all_sent = "".join(call.kwargs["text"] for call in fake_bot.send_message.call_args_list)
+    assert long_note in all_sent  # 어디에도 잘리지 않고 전부 전달됨
+    assert all(call.kwargs.get("parse_mode") is None for call in fake_bot.send_message.call_args_list)

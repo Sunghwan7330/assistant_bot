@@ -62,6 +62,26 @@ Message flow (`bot.py:handle_message`):
 
 Things a fresh read of the individual files won't make obvious:
 
+- **`telegram_utils.send_long_message(send_fn, text, parse_mode)` is the one place that knows how
+  to deliver a long Telegram message safely**, shared by `bot.py`'s `reply_safely` (wraps
+  `Message.reply_text`) and `scheduler.py`'s midnight daily-note job (wraps `Bot.send_message`) —
+  those two call shapes differ, so the shared function takes a `send_fn(chunk, parse_mode)` callback
+  instead of a `telegram` object directly. It splits text over 4000 chars into multiple messages
+  (never truncates), retries once as plain text on `BadRequest` (Markdown parse failure), and retries
+  up to twice more on `NetworkError`/`TimedOut` with a short delay. Before this existed, `bot.py`'s
+  `make_daily_note_command` and `scheduler.py`'s midnight job each had their own hand-rolled
+  `text[:3900] + "..."` truncation with none of these protections — a long daily note's tail could
+  silently vanish, and a network blip during either send had no retry. The midnight job intentionally
+  still passes `parse_mode=None` (plain text) — LLM-generated markdown sent unescaped through
+  Telegram's Markdown parser risks `BadRequest`, so that call site stays formatting-free on purpose;
+  don't "fix" it to `Markdown` without checking with the user first.
+- **`bot.py`'s `guarded(label)` decorator wraps every command/message handler** so the
+  "check `is_user_allowed` → run the handler → on any exception call `notify_error`" shell exists in
+  exactly one place instead of being copy-pasted into all five handlers. `label` is the exact prefix
+  `notify_error` used to hardcode per handler (e.g. `"Handle message error"`) — kept as-is so log
+  greps don't break. A new handler needs `@guarded("...")` and nothing else to get the same auth
+  check and error handling as the rest.
+
 - **The LLM provider is swappable, and `llm_engine.py` doesn't know which one is active.**
   `llm_providers.get_provider()` picks `GeminiProvider` or `ClaudeProvider` based on `LLM_PROVIDER`
   (`"gemini"` default, `"claude"` the alternative) and is called once at `llm_engine` import time

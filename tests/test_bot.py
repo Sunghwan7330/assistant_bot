@@ -12,11 +12,12 @@ from unittest.mock import AsyncMock
 import os
 import pytest
 from freezegun import freeze_time
-from telegram.error import BadRequest, NetworkError
+from telegram.error import NetworkError
 
 import bot
 import config
 import scheduler
+import telegram_utils
 from database import get_today_facts, get_due_reminders, save_today_fact
 
 
@@ -193,8 +194,19 @@ async def test_handle_message_recovers_from_processing_exception(monkeypatch):
     update.message.reply_text.assert_not_awaited()
 
 
+async def test_reply_safely_forwards_to_message_reply_text():
+    # 청크 분할/파싱 실패 폴백/네트워크 재시도 자체는 telegram_utils.send_long_message가
+    # 책임지고 tests/test_telegram_utils.py가 검증한다. 여기선 reply_safely가 그
+    # 헬퍼에 message.reply_text를 올바른 시그니처로 연결해주는지만 확인한다.
+    message = _FakeMessage("dummy")
+
+    await bot.reply_safely(message, "안녕하세요")
+
+    message.reply_text.assert_awaited_once_with("안녕하세요", parse_mode="Markdown")
+
+
 async def test_reply_safely_retries_after_network_error_then_succeeds(monkeypatch):
-    monkeypatch.setattr(bot.asyncio, "sleep", AsyncMock())  # 재시도 대기시간 실제로 기다리지 않음
+    monkeypatch.setattr(telegram_utils.asyncio, "sleep", AsyncMock())  # 재시도 대기시간 실제로 기다리지 않음
     message = _FakeMessage("dummy")
     message.reply_text = AsyncMock(side_effect=[NetworkError("연결 끊김"), None])
 
@@ -203,22 +215,21 @@ async def test_reply_safely_retries_after_network_error_then_succeeds(monkeypatc
     assert message.reply_text.await_count == 2
 
 
-async def test_reply_safely_raises_after_exhausting_retries(monkeypatch):
-    monkeypatch.setattr(bot.asyncio, "sleep", AsyncMock())
-    message = _FakeMessage("dummy")
-    message.reply_text = AsyncMock(side_effect=NetworkError("연결 끊김"))
+async def test_make_daily_note_command_sends_full_content_without_truncating(monkeypatch):
+    # 예전엔 4000자 넘으면 [:3900]+"..."로 뒷부분을 잘라 버렸다 — reply_safely로
+    # 바뀐 뒤에는 내용 손실 없이 여러 메시지로 나눠 보내는지 확인한다.
+    monkeypatch.setattr(bot, "ALLOWED_TELEGRAM_USER_ID", "")
 
-    with pytest.raises(NetworkError):
-        await bot.reply_safely(message, "안녕하세요")
+    long_content = "가" * 5000  # 4000자 안전 기준을 넘기는 긴 일기 내용
 
-    # 최초 시도 + REPLY_NETWORK_RETRIES회 재시도 모두 소진했는지 확인
-    assert message.reply_text.await_count == bot.REPLY_NETWORK_RETRIES + 1
+    async def fake_generate(date_str, today_facts, chat_logs):
+        return long_content
 
+    monkeypatch.setattr(bot, "generate_daily_note_markdown", fake_generate)
 
-async def test_reply_safely_falls_back_to_plain_text_on_markdown_parse_failure():
-    message = _FakeMessage("dummy")
-    message.reply_text = AsyncMock(side_effect=[BadRequest("파싱 실패"), None])
+    update = _FakeUpdate("/make_daily_note")
+    with freeze_time("2026-08-19 23:59:00"):
+        await bot.make_daily_note_command(update, _FakeContext())
 
-    await bot.reply_safely(message, "안녕*하세요")
-
-    assert message.reply_text.await_count == 2
+    all_sent_text = "".join(call.args[0] for call in update.message.reply_text.call_args_list)
+    assert long_content in all_sent_text  # 어디에도 잘리지 않고 전부 전달됨
