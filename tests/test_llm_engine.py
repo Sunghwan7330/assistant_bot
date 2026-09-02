@@ -1,6 +1,10 @@
+import pytest
+
 import llm_engine
 from llm_engine import (
+    LLMJsonError,
     clean_json_text,
+    parse_llm_json,
     render_template,
     process_user_message,
     evaluate_proactive_checkin,
@@ -26,6 +30,37 @@ def test_clean_json_text_strips_plain_fence():
 def test_clean_json_text_passthrough_when_no_fence():
     raw = '{"a": 1}'
     assert clean_json_text(raw) == '{"a": 1}'
+
+
+def test_parse_llm_json_accepts_raw_control_characters_in_strings():
+    # 실제 회귀: LLM이 response_text 값 안에 줄바꿈을 이스케이프 없이 그냥 넣어서
+    # json.loads가 "Invalid control character"로 죽고 그 대화 턴이 통째로 유실됐다
+    # (2026-09-04 20:25). strict=False로 살려낸다.
+    raw = '{"response_text": "첫 줄\n둘째 줄", "extracted_facts": ["산책함"]}'
+    parsed = parse_llm_json(raw)
+    assert parsed["response_text"] == "첫 줄\n둘째 줄"
+    assert parsed["extracted_facts"] == ["산책함"]
+
+
+def test_parse_llm_json_extracts_object_wrapped_in_prose():
+    raw = '네, 아래와 같습니다:\n{"response_text": "네!"}\n필요하면 말씀해 주세요.'
+    assert parse_llm_json(raw) == {"response_text": "네!"}
+
+
+def test_parse_llm_json_still_strips_code_fence():
+    raw = '```json\n{"response_text": "네!"}\n```'
+    assert parse_llm_json(raw) == {"response_text": "네!"}
+
+
+def test_parse_llm_json_raises_when_top_level_is_not_an_object():
+    # 호출부가 res_json["target_date"]에서 엉뚱한 TypeError를 맞기 전에 여기서 걸러야 한다.
+    with pytest.raises(LLMJsonError):
+        parse_llm_json('"그냥 문자열"')
+
+
+def test_parse_llm_json_raises_on_unrecoverable_text():
+    with pytest.raises(LLMJsonError):
+        parse_llm_json("이건 JSON이 아닙니다")
 
 
 def test_render_template_substitutes_all_placeholders():
@@ -310,3 +345,90 @@ async def test_generate_daily_note_markdown_falls_back_after_all_retries_fail(mo
 
     assert result == "# 2026-08-19 일과 기록\n\n## 수집된 정보\n- 사실1\n- 사실2"
     assert fake_provider.calls == 3  # 총 3회 시도 후 폴백
+
+
+class _SleepRecorder:
+    """asyncio.sleep을 대체하면서 '몇 초로 호출됐는지'를 기록한다 (실제로는 안 기다림)."""
+
+    def __init__(self):
+        self.calls = []
+
+    async def __call__(self, seconds):
+        self.calls.append(seconds)
+
+
+async def test_process_user_message_does_not_back_off_on_json_parse_failure(monkeypatch):
+    # 파싱 실패는 프로바이더가 멀쩡하다는 뜻이라 기다릴 이유가 없다 — 호출은 한 번
+    # 더 하되(샘플링이 달라지면 성공할 수 있으므로) 사용자를 3초 세워두진 않는다.
+    fake_provider = _FlakyToolProvider(fail_times=0, success_text="이건 JSON이 아닙니다")
+    sleeper = _SleepRecorder()
+    monkeypatch.setattr(llm_engine, "provider", fake_provider)
+    monkeypatch.setattr(llm_engine.asyncio, "sleep", sleeper)
+
+    result = await process_user_message(
+        user_text="테스트",
+        chat_history=[],
+        today_facts=[],
+        date_str="2026-08-19",
+    )
+
+    assert result["response_text"] == "죄송합니다, 대화 처리 중 오류가 발생했습니다."
+    assert fake_provider.calls == 2  # 재시도는 그대로 한 번 더 한다
+    assert sleeper.calls == []       # 다만 대기는 없다
+
+
+async def test_process_user_message_still_backs_off_on_provider_failure(monkeypatch):
+    # 반대 경우: 503 같은 프로바이더 장애는 기존대로 3초 기다렸다 재시도한다.
+    fake_provider = _FlakyToolProvider(
+        fail_times=1,
+        success_text='{"response_text": "안녕하세요!", "extracted_facts": [], "reminder_intent": null}',
+    )
+    sleeper = _SleepRecorder()
+    monkeypatch.setattr(llm_engine, "provider", fake_provider)
+    monkeypatch.setattr(llm_engine.asyncio, "sleep", sleeper)
+
+    result = await process_user_message(
+        user_text="테스트",
+        chat_history=[],
+        today_facts=[],
+        date_str="2026-08-19",
+    )
+
+    assert result["response_text"] == "안녕하세요!"
+    assert sleeper.calls == [3]
+
+
+async def test_process_user_message_survives_control_characters_end_to_end(monkeypatch):
+    # parse_llm_json 단위 테스트와 별개로, 유실됐던 그 경로(handle_message가 쓰는
+    # 반환값)가 실제로 살아 돌아오는지까지 확인한다.
+    fake_provider = _FakeProvider(
+        '{"response_text": "기록했어요!\n내일도 알려주세요.", "target_date": "2026-08-19", '
+        '"extracted_facts": ["저녁으로 냉라면을 먹음"], "reminder_intent": null}'
+    )
+    monkeypatch.setattr(llm_engine, "provider", fake_provider)
+
+    result = await process_user_message(
+        user_text="저녁으로 냉라면 먹었어",
+        chat_history=[],
+        today_facts=[],
+        date_str="2026-08-19",
+    )
+
+    assert result["extracted_facts"] == ["저녁으로 냉라면을 먹음"]
+    assert "\n" in result["response_text"]
+
+
+async def test_evaluate_proactive_checkin_survives_control_characters(monkeypatch):
+    fake_provider = _FakeProvider(
+        '{"should_send": true, "message_to_send": "오늘 하루 어떠셨어요?\n편하게 남겨주세요."}'
+    )
+    monkeypatch.setattr(llm_engine, "provider", fake_provider)
+
+    result = await evaluate_proactive_checkin(
+        checkin_topic="하루 마무리 체크",
+        today_facts=[],
+        chat_history=[],
+    )
+
+    assert result["should_send"] is True
+    assert "편하게 남겨주세요" in result["message_to_send"]
