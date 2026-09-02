@@ -21,6 +21,61 @@ def clean_json_text(raw_text: str) -> str:
         text = text[:-3]
     return text.strip()
 
+
+class LLMJsonError(ValueError):
+    """
+    LLM 응답을 JSON으로 해석하지 못했을 때 던진다. 503 같은 프로바이더 장애와
+    구분하려고 별도 타입으로 둔다 — 재시도 전 대기 여부가 다르다(_retry_delay_for).
+    """
+
+
+def parse_llm_json(raw_text: str) -> Dict[str, Any]:
+    """
+    LLM이 뱉은 텍스트를 JSON dict로 파싱한다. 코드펜스 제거(clean_json_text)만으로는
+    부족해서 실제로 대화 턴이 통째로 유실된 사례가 있어 두 가지를 더 방어한다:
+
+    1. strict=False: 기본 json.loads는 문자열 값 안에 생 개행/제어문자가 들어있으면
+       바로 예외를 던진다. LLM은 response_text 안에 줄바꿈을 이스케이프 없이 그냥
+       넣는 일이 잦다 (2026-09-04 20:25 실사례: "Invalid control character at:
+       line 2 column 94" — 그 메시지의 응답도 추출된 fact도 전부 날아갔다).
+       strict=False면 그 제어문자를 문자열 값의 일부로 그대로 받아들인다.
+    2. 바깥쪽 중괄호 블록만 잘라서 재시도: 프롬프트가 JSON만 내놓으라고 해도
+       "네, 아래와 같습니다:" 같은 설명이 앞뒤에 붙어 오는 경우가 있다. 첫 '{'부터
+       마지막 '}'까지만 남기면 살아난다.
+
+    top-level이 dict가 아니면(예: 문자열 하나만 돌려준 경우) 호출부가 키 접근에서
+    엉뚱한 TypeError를 맞기 전에 여기서 LLMJsonError로 잡는다.
+    """
+    text = clean_json_text(raw_text)
+
+    def _loads(candidate: str) -> Dict[str, Any]:
+        parsed = json.loads(candidate, strict=False)
+        if not isinstance(parsed, dict):
+            raise LLMJsonError(f"JSON 최상위가 객체가 아닙니다: {type(parsed).__name__}")
+        return parsed
+
+    try:
+        return _loads(text)
+    except json.JSONDecodeError as e:
+        start, end = text.find("{"), text.rfind("}")
+        if start != -1 and end > start:
+            try:
+                return _loads(text[start:end + 1])
+            except json.JSONDecodeError:
+                pass
+        raise LLMJsonError(f"{e} / 원문 앞부분: {text[:200]!r}") from e
+
+
+def _retry_delay_for(error: Exception, default_delay: float) -> float:
+    """
+    재시도 전에 얼마나 기다릴지. 백오프는 "서버가 잠깐 과부하"(503 등)일 때나 의미가
+    있고, JSON 파싱 실패는 오히려 호출 자체는 멀쩡히 성공했다는 뜻이라 기다려봐야
+    달라지는 게 없다. 다시 뽑으면 샘플링이 달라져 성공할 수 있으니 호출은 한 번 더
+    하되, 사용자를 세워두는 대기는 건너뛴다.
+    """
+    return 0 if isinstance(error, LLMJsonError) else default_delay
+
+
 def render_template(template_str: str, **kwargs) -> str:
     res = template_str
     for key, value in kwargs.items():
@@ -86,15 +141,17 @@ async def process_user_message(
             response_text = await asyncio.to_thread(
                 provider.generate_with_tools, prompt, tools=TOOL_SPECS, tool_executor=execute_tool
             )
-            res_json = json.loads(clean_json_text(response_text))
+            res_json = parse_llm_json(response_text)
             if "target_date" not in res_json or not res_json["target_date"]:
                 res_json["target_date"] = date_str
             return res_json
         except Exception as e:
             last_error = e
             if attempt < len(retry_delays):
-                logger.warning(f"[LLM Error in process_user_message] (재시도 {attempt + 1}/{len(retry_delays)}, {retry_delays[attempt]}초 후): {e}")
-                await asyncio.sleep(retry_delays[attempt])
+                delay = _retry_delay_for(e, retry_delays[attempt])
+                logger.warning(f"[LLM Error in process_user_message] (재시도 {attempt + 1}/{len(retry_delays)}, {delay}초 후): {e}")
+                if delay:
+                    await asyncio.sleep(delay)
 
     logger.error(f"[LLM Error in process_user_message]: 재시도 모두 실패: {last_error}")
     return {
@@ -140,12 +197,14 @@ async def evaluate_proactive_checkin(
     for attempt in range(len(retry_delays) + 1):
         try:
             response_text = await asyncio.to_thread(provider.generate_text, prompt, json_mode=True)
-            return json.loads(clean_json_text(response_text))
+            return parse_llm_json(response_text)
         except Exception as e:
             last_error = e
             if attempt < len(retry_delays):
-                logger.warning(f"[Proactive Checkin LLM Error] (재시도 {attempt + 1}/{len(retry_delays)}, {retry_delays[attempt]}초 후): {e}")
-                await asyncio.sleep(retry_delays[attempt])
+                delay = _retry_delay_for(e, retry_delays[attempt])
+                logger.warning(f"[Proactive Checkin LLM Error] (재시도 {attempt + 1}/{len(retry_delays)}, {delay}초 후): {e}")
+                if delay:
+                    await asyncio.sleep(delay)
 
     logger.error(f"[Proactive Checkin LLM Error]: 재시도 모두 실패: {last_error}")
     return {"should_send": False, "message_to_send": ""}
