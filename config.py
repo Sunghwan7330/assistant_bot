@@ -18,6 +18,8 @@ OBSIDIAN_VAULT_PATH = os.getenv("OBSIDIAN_VAULT_PATH", "/home/chak1212/obsidian_
 # 별도의 LLM Wiki 프로젝트가 관리하는 지식베이스. 이 봇은 읽기만 하고 절대 쓰지
 # 않는다 (ensure_directories()에 WIKI_DIR을 넣지 않는 것도 그래서 의도적임).
 WIKI_DIR = os.getenv("WIKI_DIR", os.path.join(OBSIDIAN_VAULT_PATH, "wiki"))
+# 볼트의 02:00 cron이 남기는 위키 compile 로그. wiki_health.py가 읽기만 한다.
+COMPILE_LOG_DIR = os.getenv("COMPILE_LOG_DIR", os.path.join(OBSIDIAN_VAULT_PATH, ".compile-logs"))
 DB_PATH = os.getenv("DB_PATH", "assistant.db")
 LOG_DIR = os.getenv("LOG_DIR", "logs")
 NOTIFY_ERRORS_TO_TELEGRAM = os.getenv("NOTIFY_ERRORS_TO_TELEGRAM", "false").lower() == "true"
@@ -31,6 +33,9 @@ CHECKIN_SCHEDULES = [
     {"name": "evening_checkin", "hour": 18, "minute": 30, "topic": "퇴근 및 저녁 일정 확인"},
     {"name": "night_checkin", "hour": 22, "minute": 30, "topic": "하루 마무리 체크"},
 ]
+
+# 위키 갱신 상태 점검 시각. 볼트 cron(02:00)이 끝난 뒤여야 한다.
+WIKI_HEALTH_CHECK = {"hour": 9, "minute": 5}
 
 def ensure_directories():
     os.makedirs(OBSIDIAN_VAULT_PATH, exist_ok=True)
