@@ -17,6 +17,7 @@
 
 3. **LLM Wiki 인물/장소/일 검색**
    * 대화 중 위키에 등재된 이름(`[[정승구]]`처럼 위키 파일명과 동일한 고유명사)이 언급되면 해당 페이지를 자동으로 찾아 대화 컨텍스트에 포함합니다. 임베딩·벡터DB 없이 파일명 매칭만으로 동작합니다.
+   * 사용자가 날짜나 이름을 모른 채 물어보면("지난번에 간 그 식당 어디였지?") `search_memory` 도구가 위키 **내용**을 키워드로 훑습니다. 위키에서 한 건도 못 찾으면 Daily Note를 대신 검색합니다 — 위키는 새벽 compile 기준이라 오늘·어제 일이 아직 없기 때문입니다.
 
 4. **프롬프트 마크다운 분리 (`prompts/*.md`)**
    * 페르소나, 대화 분석, 정기 체크포인트, 일기 합성 프롬프트를 완전 분리하여 코드 수정 없이 자유롭게 커스텀 및 확장할 수 있습니다.
@@ -47,7 +48,7 @@
     * `LLM_PROVIDER` 환경변수 하나로 Google Gemini와 Claude API(`llm_providers.py`) 사이를 전환합니다. `process_user_message`/`evaluate_proactive_checkin`/`generate_daily_note_markdown` 등 나머지 코드는 어느 쪽을 쓰는지 몰라도 되게 분리돼 있습니다.
 
 13. **필요할 때만 실제로 과거 기록을 열어보는 멀티턴 tool use (`bot_tools.py`)**
-    * "8월 15일 일기 알려줘" 같은 요청엔 `read_daily_note`/`read_wiki_page` 도구를 LLM이 직접 호출해서 실제 파일을 읽고 답합니다. 도구가 필요 없는 평범한 메시지는 지금까지처럼 한 번의 호출로 끝나서 속도/비용 변화가 없고, Gemini/Claude 양쪽 다 동일한 도구 스펙을 공유합니다.
+    * "8월 15일 일기 알려줘" 같은 요청엔 `read_daily_note`/`read_wiki_page` 도구를, "지난번에 간 그 식당" 같이 날짜를 모르는 요청엔 `search_memory` 도구를 LLM이 직접 호출해서 실제 파일을 읽고 답합니다. 도구가 필요 없는 평범한 메시지는 지금까지처럼 한 번의 호출로 끝나서 속도/비용 변화가 없고, Gemini/Claude 양쪽 다 동일한 도구 스펙을 공유합니다.
 
 ---
 
@@ -59,9 +60,9 @@ telegram_assistant_bot/
 ├── database.py           # SQLite 연동 (대화 로그, today_facts, 알림 큐)
 ├── llm_engine.py         # 프롬프트 렌더링, 소급 분석 (provider는 llm_providers에 위임)
 ├── llm_providers.py      # Gemini/Claude 프로바이더 추상화 (LLM_PROVIDER로 전환)
-├── bot_tools.py          # Gemini/Claude 공용 tool 스펙 + 실행 디스패처 (read_daily_note, read_wiki_page)
-├── obsidian_writer.py    # 옵시디언 마크다운 일기/raw 로그 저장 + read_daily_note
-├── wiki_reader.py        # LLM Wiki 읽기 전용 참조 (프로필, 인물/장소 검색, read_wiki_page)
+├── bot_tools.py          # Gemini/Claude 공용 tool 스펙 + 실행 디스패처 (read_daily_note, read_wiki_page, search_memory)
+├── obsidian_writer.py    # 옵시디언 마크다운 일기/raw 로그 저장 + read_daily_note, search_daily_notes
+├── wiki_reader.py        # LLM Wiki 읽기 전용 참조 (프로필, 파일명/내용 검색, read_wiki_page)
 ├── scheduler.py          # APScheduler 기반 정기 체크포인트 및 자정 일기 트리거
 ├── bot.py                # 텔레그램 봇 이벤트 핸들러 및 에러 처리
 ├── logger.py             # 일간 회전 로깅 및 텔레그램 에러 알림 핸들러

@@ -3,8 +3,8 @@ Gemini/Claude 양쪽 provider가 공유하는 tool 정의 + 실행 디스패처.
 
 한 번만 정의해두고 llm_providers.py의 GeminiProvider/ClaudeProvider가 각자
 자기 SDK 형식(FunctionDeclaration vs input_schema)으로 변환해서 쓴다 —
-"read_daily_note"/"read_wiki_page"가 뭘 하는 도구인지는 여기 한 곳에만
-적혀있다.
+"read_daily_note"/"read_wiki_page"/"search_memory"가 뭘 하는 도구인지는 여기
+한 곳에만 적혀있다.
 
 실제 파일 읽기는 obsidian_writer.py/wiki_reader.py에 있고, 여기서는 그 결과를
 LLM에게 돌려줄 문자열로 포장하는 역할만 한다. execute_tool()은 절대 예외를
@@ -13,8 +13,8 @@ tool-use 루프가 안 끊긴다.
 """
 from typing import Any, Dict
 
-from obsidian_writer import read_daily_note
-from wiki_reader import read_wiki_page
+from obsidian_writer import read_daily_note, search_daily_notes
+from wiki_reader import read_wiki_page, search_wiki_content
 
 # Claude의 input_schema, Gemini의 parameters_json_schema 둘 다 이 JSON Schema
 # 형식을 그대로 받아들인다.
@@ -57,7 +57,61 @@ TOOL_SPECS = [
             "required": ["path"],
         },
     },
+    {
+        "name": "search_memory",
+        "description": (
+            "과거 기록 전체를 키워드로 검색한다. 사용자가 날짜나 정확한 이름을 모른 채 "
+            "과거를 물어볼 때 쓴다 (예: \"지난번에 간 그 식당 어디였지?\", \"요즘 뭐 하고 지냈지?\"). "
+            "LLM Wiki를 먼저 찾고, 거기서 한 건도 안 나오면 Daily Note를 대신 검색해 준다 — "
+            "어느 쪽에서 찾았는지는 결과에 [위키]/[일기]로 표시된다. "
+            "키워드는 반드시 명사 형태로 넣어라 (\"식당\", \"천미향\", \"운동\", \"영화\"). "
+            "조사가 붙은 형태는 같이 잡히지만 어미가 바뀐 형태(\"먹었다\" vs \"먹음\")는 못 잡는다. "
+            "결과에 나온 페이지 경로나 날짜로 더 자세한 내용이 필요하면 "
+            "read_wiki_page / read_daily_note로 이어서 읽어라."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "keyword": {
+                    "type": "string",
+                    "description": "검색할 명사 키워드 (예: 식당, 천미향, 운동)",
+                }
+            },
+            "required": ["keyword"],
+        },
+    },
 ]
+
+
+def _search_memory(keyword: str) -> str:
+    """
+    위키 우선 + Daily Notes 폴백. "위키에 매칭이 0건일 때만" 일기를 뒤진다.
+
+    폴백 판정을 LLM이 아니라 여기서(코드로) 하는 이유: tool 라운드를 하나도 더 쓰지
+    않고(max_rounds 여유 유지), 같은 질문이면 항상 같은 경로를 타서 재현·테스트가
+    되기 때문이다. "0건"이라는 기계적 기준으로 충분한 이유는, 폴백이 실제로 필요한
+    상황이 대부분 0건 상황이기 때문 — 위키는 새벽 2시 compile 기준이라 오늘·어제 일이
+    아직 안 들어가 있다. 반대로 위키에서 뭔가 걸렸는데 더 자세히 알고 싶은 경우는,
+    결과에 이미 날짜가 박혀 있으니 LLM이 read_daily_note로 이어가면 된다.
+    """
+    keyword = (keyword or "").strip()
+    if not keyword:
+        return "검색할 키워드가 비어 있습니다. 명사 키워드를 넣어서 다시 호출하세요."
+
+    wiki_hits = search_wiki_content(keyword)
+    if wiki_hits:
+        lines = "\n".join(f"[위키] {h['path']}: {h['line']}" for h in wiki_hits)
+        return f"'{keyword}' 위키 검색 결과 {len(wiki_hits)}건:\n{lines}"
+
+    note_hits = search_daily_notes(keyword)
+    if note_hits:
+        lines = "\n".join(f"[일기] {h['date']}: {h['line']}" for h in note_hits)
+        return (
+            f"'{keyword}'(으)로 위키에선 찾은 게 없어 Daily Note를 대신 검색했습니다. "
+            f"{len(note_hits)}건:\n{lines}"
+        )
+
+    return f"'{keyword}'에 대한 기록을 위키와 Daily Note 어디에서도 찾지 못했습니다."
 
 
 def execute_tool(name: str, args: Dict[str, Any]) -> str:
@@ -68,6 +122,8 @@ def execute_tool(name: str, args: Dict[str, Any]) -> str:
         if name == "read_wiki_page":
             content = read_wiki_page(args["path"])
             return content if content is not None else f"'{args['path']}' 위키 페이지가 없습니다."
+        if name == "search_memory":
+            return _search_memory(args["keyword"])
         return f"알 수 없는 도구입니다: {name}"
     except Exception as e:
         return f"도구 실행 중 오류가 발생했습니다: {e}"

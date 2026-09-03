@@ -11,6 +11,7 @@ from wiki_reader import (
     get_wiki_profile,
     read_wiki_page,
     search_wiki,
+    search_wiki_content,
 )
 
 
@@ -149,3 +150,125 @@ def test_read_wiki_page_reads_existing_page():
 def test_read_wiki_page_rejects_path_traversal():
     with pytest.raises(ValueError):
         read_wiki_page("../../etc/passwd")
+
+
+def test_search_wiki_content_returns_empty_when_dir_missing():
+    assert search_wiki_content("식당") == []
+
+
+def test_search_wiki_content_returns_empty_for_blank_keyword():
+    _write("places/천미향.md", "- 회사 근처 중식당")
+
+    assert search_wiki_content("") == []
+    assert search_wiki_content("   ") == []
+
+
+def test_search_wiki_content_matches_inside_page_body():
+    # 파일명 매칭(search_wiki)과 달리, 사용자가 이름을 몰라도("식당") 본문에서 찾아낸다.
+    _write("places/천미향.md", "# 천미향\n- 회사 근처 중식당 (탕볶밥).\n- 9/10 탕볶밥으로 점심.")
+    _write("people/박동석.md", "# 박동석\n- 회사 동료.")
+
+    results = search_wiki_content("식당")
+
+    assert len(results) == 1
+    assert results[0]["path"] == os.path.join("places", "천미향.md")
+    assert "중식당" in results[0]["line"]
+
+
+def test_search_wiki_content_includes_index_pages():
+    # 파일명 매칭용 _EXCLUDED_FILENAMES와 정반대 — 내용 검색에선 _index.md가 제일 값지다.
+    _write("places/_index.md", "- [[천미향]] — 회사 근처 중식당. 8/26, 9/10 두 차례 점심")
+    _write("index.md", "- [[places/_index|장소]] (9) — 본가, 회사, 천미향")
+
+    paths = {r["path"] for r in search_wiki_content("천미향")}
+
+    assert os.path.join("places", "_index.md") in paths
+    assert "index.md" in paths
+
+
+def test_search_wiki_content_excludes_log_and_profile():
+    # log.md는 ingest 연대기라 노이즈, 나.md는 이미 프롬프트에 통째로 들어가 있어 중복.
+    _write("log.md", "## [2026-09-10] ingest | 천미향에서 탕볶밥 점심")
+    _write("나.md", "- 점심은 주로 천미향 같은 회사 근처 식당에서 해결")
+    _write("places/천미향.md", "- 회사 근처 중식당")
+
+    results = search_wiki_content("천미향")
+
+    assert [r["path"] for r in results] == [os.path.join("places", "천미향.md")]
+
+
+def test_search_wiki_content_is_case_insensitive():
+    _write("work/AI 비서 토이프로젝트.md", "- Claude Code로 개발 중")
+
+    assert len(search_wiki_content("claude code")) == 1
+
+
+def test_search_wiki_content_trims_very_long_line_around_match():
+    # index.md의 "현황"은 줄바꿈 없이 5천 자를 넘는 한 줄이라, 통째로 돌려주면
+    # 매칭 하나가 프롬프트를 잡아먹는다.
+    long_line = "앞" * 3000 + "천미향에서 탕볶밥" + "뒤" * 3000
+    _write("index.md", long_line)
+
+    results = search_wiki_content("천미향", context_chars=50)
+
+    assert len(results) == 1
+    line = results[0]["line"]
+    assert "천미향에서 탕볶밥" in line
+    assert len(line) < 200          # 6천 자짜리 줄이 잘려 나왔다
+    assert line.startswith("…") and line.endswith("…")
+
+
+def test_search_wiki_content_caps_hits_per_page():
+    _write("places/천미향.md", "\n".join(f"- {i}회 방문: 탕볶밥" for i in range(10)))
+
+    assert len(search_wiki_content("탕볶밥", max_per_page=3)) == 3
+
+
+def test_search_wiki_content_caps_total_results():
+    for name in ("가", "나", "다", "라"):
+        _write(f"places/{name}.md", "- 점심\n- 점심\n- 점심")
+
+    assert len(search_wiki_content("점심", max_results=5)) == 5
+
+
+def test_search_wiki_content_matches_page_title_even_if_body_never_repeats_it():
+    # 실제 볼트는 모든 페이지가 "# 제목"으로 시작하지만 그건 위키 쪽 컨벤션이라
+    # 기대면 안 된다 — 본문에 이름이 한 번도 안 나와도 제목으로 찾아져야 한다.
+    _write("places/천미향.md", "---\ntype: place\n---\n\n- 회사 근처 중식당 (탕볶밥).")
+
+    results = search_wiki_content("천미향")
+
+    assert len(results) == 1
+    assert results[0]["path"] == os.path.join("places", "천미향.md")
+    assert "제목 일치" in results[0]["line"]
+    assert "회사 근처 중식당" in results[0]["line"]  # 이 페이지가 뭔지 한 줄로 같이 보여준다
+
+
+def test_search_wiki_content_returns_latest_occurrences_of_a_very_long_line():
+    # index.md "현황"처럼 시간순으로 덧붙여 쓴 초장문 한 줄에서, 앞에서 한 건만 뽑으면
+    # 제일 오래된 언급만 걸리고 최신 상황이 묻힌다 (실제로 `드라마` 검색이 9/7
+    # "시청 중"만 돌려주고 9/9 완결을 놓쳤다).
+    long_line = (
+        "9/7 드라마 6화 시청" + "중간" * 500
+        + "9/8 드라마 8화 시청" + "중간" * 500
+        + "9/9 드라마 완결 시청"
+    )
+    _write("index.md", long_line)
+
+    results = search_wiki_content("드라마", context_chars=30, max_per_page=2)
+    joined = " ".join(r["line"] for r in results)
+
+    assert len(results) == 2
+    assert "9/9 드라마 완결 시청" in joined   # 최신 언급이 반드시 포함된다
+    assert "9/7" not in joined                # 상한을 넘으면 오래된 쪽이 밀려난다
+
+
+def test_search_wiki_content_merges_overlapping_windows():
+    # 가까이 붙은 매칭 두 개가 각각 창을 만들면 같은 텍스트를 두 번 보내게 된다.
+    long_line = "앞" * 500 + "운동 그리고 운동" + "뒤" * 500
+    _write("index.md", long_line)
+
+    results = search_wiki_content("운동", context_chars=50, max_per_page=3)
+
+    assert len(results) == 1
+    assert "운동 그리고 운동" in results[0]["line"]

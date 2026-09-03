@@ -18,8 +18,19 @@ from logger import logger
 DEFAULT_WIKI_PROFILE = "(위키 프로필이 아직 없습니다. wiki/나.md가 생성되면 자동으로 반영됩니다.)"
 DEFAULT_SCHEDULE_CONTEXT = "(등록된 일정/기념일이 없습니다.)"
 
-# 검색 대상에서 제외하는 카탈로그/메타 페이지. 개별 인물/장소/일 페이지만 검색한다.
+# 파일명 매칭(search_wiki) 대상에서 제외하는 카탈로그/메타 페이지. 개별 인물/장소/일
+# 페이지만 검색한다.
 _EXCLUDED_FILENAMES = {"_index.md", "index.md", "log.md", "나.md"}
+
+# 내용 검색(search_wiki_content) 대상에서 제외하는 파일. _EXCLUDED_FILENAMES와 목적이
+# 정반대라 일부러 따로 둔다 — 파일명 매칭에선 쓸모없던 _index.md/index.md가 내용
+# 검색에선 오히려 제일 값어치 있는 파일이다 (places/_index.md 한 장에 장소 9곳 +
+# 1회성 "관찰 후보" 10곳이 날짜·메뉴·동석자까지 한 줄씩 요약돼 있다).
+#  - log.md: ingest 연대기라 위키 전체의 1/3 크기이고 거의 모든 키워드가 여러 번
+#    걸린다. 사용자 질문에 답하는 데 쓸모 있는 내용은 이미 엔티티 페이지에 정리돼
+#    있으므로 노이즈만 된다.
+#  - 나.md: get_wiki_profile()로 이미 모든 프롬프트에 통째로 들어가 있어 중복이다.
+_CONTENT_SEARCH_EXCLUDED = {"log.md", "나.md"}
 
 
 def get_wiki_profile() -> str:
@@ -123,5 +134,137 @@ def search_wiki(query: str, max_pages: int = 10, max_chars_per_page: int = 800) 
             logger.warning(f"[Wiki] {path} 읽기 실패: {e}")
             continue
         results.append({"title": title, "content": content[:max_chars_per_page]})
+
+    return results
+
+
+def _snippets(line: str, needle: str, context_chars: int, limit: int) -> List[str]:
+    """
+    매칭된 줄에서 키워드 주변만 잘라낸다. index.md의 "현황" 문단처럼 줄바꿈 없이
+    이어 쓴 연대기는 한 줄이 5천 자를 넘어서, 줄 전체를 그대로 돌려주면 매칭 하나가
+    프롬프트를 통째로 잡아먹는다. 잘린 쪽엔 …를 붙여 이어지는 내용이 있음을 알린다.
+
+    한 줄에 키워드가 여러 번 나오면 최대 limit개의 창을 돌려주되 **뒤쪽(나중) 것부터**
+    고른다. 그런 초장문 줄은 하나같이 시간순으로 덧붙여 쓴 연대기라 뒤가 최신이고,
+    사용자가 "지난번에"라고 물을 때 궁금한 것도 최신 쪽이다. 앞에서 한 건만 뽑던
+    때는 `드라마`를 검색하면 9/7 "시즌1 시청 중(6화)"만 나오고 9/9 완결 시청은
+    묻혔다. 창이 서로 겹치면 같은 텍스트를 두 번 보내지 않도록 하나로 합친다.
+    """
+    text = line.strip()
+    if len(text) <= context_chars * 2:
+        return [text]
+
+    lowered = text.lower()
+    positions = []
+    idx = lowered.find(needle)
+    while idx != -1:
+        positions.append(idx)
+        idx = lowered.find(needle, idx + len(needle))
+
+    if not positions:  # 이론상 도달 불가(호출 전에 이미 매칭 확인). 방어적으로 앞부분만.
+        return [text[:context_chars * 2] + "…"]
+
+    windows = []
+    for pos in positions[-max(limit, 1):]:
+        start = max(0, pos - context_chars)
+        end = min(len(text), pos + len(needle) + context_chars)
+        if windows and start <= windows[-1][1]:
+            windows[-1] = (windows[-1][0], max(windows[-1][1], end))
+        else:
+            windows.append((start, end))
+
+    return [
+        ("…" if start > 0 else "") + text[start:end] + ("…" if end < len(text) else "")
+        for start, end in windows
+    ]
+
+
+def _first_content_line(lines: List[str]) -> str:
+    """
+    YAML frontmatter와 제목(#) 줄을 건너뛴 첫 실질 내용 줄. 페이지 제목만 키워드와
+    일치했을 때 "그래서 이 페이지가 뭔데"를 한 줄로 보여주는 용도.
+    """
+    in_frontmatter = False
+    for i, raw in enumerate(lines):
+        line = raw.strip()
+        if i == 0 and line == "---":
+            in_frontmatter = True
+            continue
+        if in_frontmatter:
+            if line == "---":
+                in_frontmatter = False
+            continue
+        if line and not line.startswith("#"):
+            return line
+    return ""
+
+
+def search_wiki_content(
+    keyword: str,
+    max_results: int = 20,
+    max_per_page: int = 3,
+    context_chars: int = 150,
+) -> List[Dict[str, Any]]:
+    """
+    위키 페이지들의 *내용*을 키워드로 훑어서 매칭된 줄을 돌려준다.
+    파일명만 보는 search_wiki()와 달리, 사용자가 대상의 이름을 모를 때
+    ("지난번에 간 그 식당") 쓰기 위한 검색이다.
+
+    페이지 제목(파일명)과 본문 양쪽을 본다. 임베딩 없이 단순 부분 문자열 매칭
+    (대소문자 무시)인데, 위키가 이미 엔티티별로
+    집계돼 있어서 이걸로 충분하다 — "천미향"이면 places/천미향.md 한 장에 방문
+    이력이 다 모여 있다. 한국어 조사는 포함 관계라 "천미향"이 "천미향에서"도 잡지만
+    어미 변화("먹음" vs "먹었다")는 못 잡으므로, 호출하는 쪽(LLM)이 키워드를 명사로
+    뽑아야 한다 — bot_tools.TOOL_SPECS의 설명에 그렇게 지시해뒀다.
+
+    한 페이지가 결과를 독점하지 않도록 max_per_page로 페이지당 상한을 두고, 전체는
+    max_results에서 끊는다. 정렬은 경로 사전순 — glob 순서는 파일시스템에 따라 달라져
+    같은 질문에 다른 결과가 나올 수 있어서다.
+    """
+    if not keyword or not os.path.isdir(WIKI_DIR):
+        return []
+
+    needle = keyword.strip().lower()
+    if not needle:
+        return []
+
+    results: List[Dict[str, Any]] = []
+    for path in sorted(glob.glob(os.path.join(WIKI_DIR, "**", "*.md"), recursive=True)):
+        if os.path.basename(path) in _CONTENT_SEARCH_EXCLUDED:
+            continue
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                lines = f.read().splitlines()
+        except OSError as e:
+            logger.warning(f"[Wiki] {path} 읽기 실패: {e}")
+            continue
+
+        rel_path = os.path.relpath(path, WIKI_DIR)
+        page_hits = 0
+
+        # 파일명(=페이지 제목)도 매칭 대상이다. 실제 볼트는 모든 페이지가 "# 제목"으로
+        # 시작해서 본문 검색만으로도 대개 걸리지만, 그건 이 봇이 소유하지 않은 위키
+        # 쪽 컨벤션이라 기대면 안 된다 — 본문이 자기 이름을 한 번도 안 쓰는 페이지가
+        # 생기는 순간 "천미향"으로 places/천미향.md를 못 찾는 사태가 된다.
+        title = os.path.basename(path)[:-3]
+        if needle in title.lower():
+            results.append({
+                "path": rel_path,
+                "line": f"(페이지 제목 일치) {_first_content_line(lines)}".strip(),
+            })
+            page_hits += 1
+
+        for line in lines:
+            if needle not in line.lower():
+                continue
+            for snippet in _snippets(line, needle, context_chars, max_per_page - page_hits):
+                results.append({"path": rel_path, "line": snippet})
+                page_hits += 1
+                if page_hits >= max_per_page or len(results) >= max_results:
+                    break
+            if page_hits >= max_per_page or len(results) >= max_results:
+                break
+        if len(results) >= max_results:
+            break
 
     return results

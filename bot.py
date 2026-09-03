@@ -93,7 +93,7 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "💡 **비서 봇 사용 가이드**\n\n"
         "1. **일상 대화**: 출근, 식사, 약속, 기분 등을 자유롭게 공유해 주세요.\n"
         "2. **과거 소급 일기**: \"어제 OO 만났어\" 라고 말하면 과거 날짜의 일기도 자동 업데이트됩니다.\n"
-        "3. **과거 검색(RAG)**: \"지난번에 간 식당 어디였지?\" 하고 물어보시면 과거 일기를 검색해 드립니다.\n"
+        "3. **과거 검색**: \"지난번에 간 식당 어디였지?\" 하고 물어보시면 LLM Wiki와 과거 일기를 검색해 드립니다.\n"
         "4. **스마트 알림**: \"내일 3시에 미팅 알림해줘\" 라고 말해보세요."
     )
     await update.message.reply_text(help_text, parse_mode="Markdown")

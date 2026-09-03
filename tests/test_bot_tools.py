@@ -22,7 +22,7 @@ def _clean_dirs():
 
 def test_tool_specs_have_expected_names():
     names = {t["name"] for t in TOOL_SPECS}
-    assert names == {"read_daily_note", "read_wiki_page"}
+    assert names == {"read_daily_note", "read_wiki_page", "search_memory"}
 
 
 def test_execute_tool_read_daily_note_success():
@@ -75,3 +75,61 @@ def test_execute_tool_unknown_name_does_not_raise():
     result = execute_tool("delete_everything", {})
 
     assert "알 수 없는" in result
+
+
+def _write_wiki(rel_path: str, content: str) -> None:
+    full_path = os.path.join(WIKI_DIR, rel_path)
+    os.makedirs(os.path.dirname(full_path), exist_ok=True)
+    with open(full_path, "w", encoding="utf-8") as f:
+        f.write(content)
+
+
+def _write_note(date_str: str, content: str) -> None:
+    os.makedirs(_DAILY_NOTES_DIR, exist_ok=True)
+    with open(os.path.join(_DAILY_NOTES_DIR, f"{date_str}.md"), "w", encoding="utf-8") as f:
+        f.write(content)
+
+
+def test_search_memory_prefers_wiki_when_it_has_hits():
+    # 위키에 걸리면 일기는 아예 안 본다 — 위키가 이미 집계된 정보라서.
+    _write_wiki("places/천미향.md", "- 회사 근처 중식당 (탕볶밥).")
+    _write_note("2026-09-10", "- **장소**: [[천미향]]")
+
+    result = execute_tool("search_memory", {"keyword": "천미향"})
+
+    assert "[위키]" in result
+    assert "중식당" in result
+    assert "[일기]" not in result
+
+
+def test_search_memory_falls_back_to_daily_notes_when_wiki_has_no_hits():
+    # 위키는 새벽 compile 기준이라 최근 일이 아직 없다 — 그 구멍을 일기가 메운다.
+    _write_wiki("places/천미향.md", "- 회사 근처 중식당 (탕볶밥).")
+    _write_note("2026-09-12", "- 저녁으로 비빔면을 먹음")
+
+    result = execute_tool("search_memory", {"keyword": "비빔면"})
+
+    assert "[일기] 2026-09-12" in result
+    assert "비빔면" in result
+    assert "위키에선 찾은 게 없어" in result
+
+
+def test_search_memory_reports_when_nothing_found_anywhere():
+    _write_wiki("places/천미향.md", "- 회사 근처 중식당")
+
+    result = execute_tool("search_memory", {"keyword": "스카이다이빙"})
+
+    assert "찾지 못했습니다" in result
+
+
+def test_search_memory_rejects_blank_keyword():
+    result = execute_tool("search_memory", {"keyword": "  "})
+
+    assert "키워드가 비어 있습니다" in result
+
+
+def test_search_memory_missing_argument_does_not_raise():
+    # execute_tool은 어떤 경우에도 예외를 밖으로 던지면 안 된다 (tool-use 루프가 끊긴다).
+    result = execute_tool("search_memory", {})
+
+    assert "오류가 발생했습니다" in result
