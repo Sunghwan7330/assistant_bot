@@ -67,3 +67,47 @@ async def test_midnight_job_sends_full_note_without_truncating_or_markdown(monke
     all_sent = "".join(call.kwargs["text"] for call in fake_bot.send_message.call_args_list)
     assert long_note in all_sent  # 어디에도 잘리지 않고 전부 전달됨
     assert all(call.kwargs.get("parse_mode") is None for call in fake_bot.send_message.call_args_list)
+
+
+async def test_wiki_health_job_sends_alert_and_keeps_it_out_of_raw(monkeypatch):
+    # raw/는 위키 compile의 입력이라, "위키 compile이 실패했다"는 알림을 거기 남기면
+    # 다음 compile이 그걸 그날의 일과로 읽어 위키에 적어 넣는다. chat_logs에는 남겨야
+    # 사용자가 되물었을 때 봇이 자기가 한 말을 안다.
+    saved_raw, saved_chat = [], []
+    monkeypatch.setattr(scheduler, "check_wiki_health", lambda: "⚠️ LLM Wiki 갱신에 문제가 있어 보입니다.\n\n• 오늘 compile 기록이 오류로 끝났습니다.")
+    monkeypatch.setattr(scheduler, "save_raw_chat_log", lambda *a: saved_raw.append(a))
+    monkeypatch.setattr(scheduler, "save_chat_message", lambda *a: saved_chat.append(a))
+
+    fake_bot = AsyncMock()
+    monkeypatch.setattr(scheduler, "telegram_app", SimpleNamespace(bot=fake_bot))
+    monkeypatch.setattr(scheduler, "target_chat_id", 999)
+
+    await scheduler.run_wiki_health_check_job()
+
+    sent = fake_bot.send_message.call_args.kwargs
+    assert "LLM Wiki 갱신에 문제" in sent["text"]
+    assert sent["parse_mode"] is None  # compile 로그의 원문 에러가 섞이므로 평문
+    assert saved_chat and saved_chat[0][0] == "bot"
+    assert saved_raw == []
+
+
+async def test_wiki_health_job_stays_silent_when_healthy(monkeypatch):
+    monkeypatch.setattr(scheduler, "check_wiki_health", lambda: None)
+
+    fake_bot = AsyncMock()
+    monkeypatch.setattr(scheduler, "telegram_app", SimpleNamespace(bot=fake_bot))
+    monkeypatch.setattr(scheduler, "target_chat_id", 999)
+
+    await scheduler.run_wiki_health_check_job()
+
+    fake_bot.send_message.assert_not_called()
+
+
+async def test_wiki_health_job_skips_when_no_target_chat(monkeypatch):
+    monkeypatch.setattr(scheduler, "target_chat_id", None)
+    called = []
+    monkeypatch.setattr(scheduler, "check_wiki_health", lambda: called.append(1))
+
+    await scheduler.run_wiki_health_check_job()
+
+    assert called == []

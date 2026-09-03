@@ -43,7 +43,8 @@ Message flow (`bot.py:handle_message`):
 4. `scheduler.py` (APScheduler, runs in-process on the same asyncio loop) drives everything
    time-based: 4x/day proactive check-in evaluation (`evaluate_proactive_checkin` decides *whether*
    to speak, not just what), a 00:00 job that synthesizes + saves + sends the finished daily note,
-   and a 1-minute reminder-queue poll.
+   a daily 09:05 wiki-health check (`wiki_health.check_wiki_health`, see below), and a 1-minute
+   reminder-queue poll.
 5. All three LLM call sites — `process_user_message()`, `evaluate_proactive_checkin()`, and
    `generate_daily_note_markdown()` (does the real daily-note synthesis per `prompts/daily_note.md`:
    YAML frontmatter, time-of-day sections, `[[wikilinks]]`) — are `async def` and retry on a
@@ -168,6 +169,26 @@ Things a fresh read of the individual files won't make obvious:
     empty/default output rather than erroring — don't add directory creation for it anywhere
     (`ensure_directories()` deliberately excludes `WIKI_DIR`; this bot must never create or write
     into wiki paths).
+- **`wiki_health.py` watches whether that separate wiki pipeline is actually running, because when it
+  fails it fails silently.** The vault's own 02:00 cron runs `claude -p "compile"`, and on
+  2026-09-12 that run was cut off by an API 429 ("You've hit your session limit") while the cron
+  script still logged `exit code: 0` — `claude -p` exits 0 even on an API error, so the exit code is
+  worthless as a signal. Nobody found out. Left unattended this degrades the bot quietly: the
+  `wiki/schedule/` dates behind proactive check-ins go stale, `wiki/나.md` stops growing, and
+  `search_memory` stops finding recent events. The check looks at exactly two things, and reports
+  whichever fires: (a) the ingest cursor in `wiki/log.md` (`기준: YYYY-MM-DD`) vs. yesterday — the
+  honest "how far behind is the wiki" measure, and (b) whether *today's* compile log under
+  `COMPILE_LOG_DIR` (default `OBSIDIAN_VAULT_PATH/.compile-logs`) ended cleanly. Both are needed:
+  the 9/12 failure advanced the cursor to 9/11 *before* dying, so (a) alone saw nothing wrong, while
+  a cron that never runs at all shows up only in (a). Deliberately **not** a signal: "there is no log
+  for today" on its own — that would false-alarm the moment the cron schedule changes, and a wiki
+  that genuinely fell behind is caught by (a) anyway. Log parsing is deliberately loose (the format
+  is not ours and varies: JSON one-liner from `--output-format json`, plain prose from a manual run,
+  or just a start line from an interrupted one), and an unreadable/reworded cursor line makes the
+  check go silent rather than cry wolf — the wording belongs to `wiki-AGENTS.md`, not to this repo.
+  The alert job in `scheduler.py` writes the message to `chat_logs` but **deliberately skips
+  `save_raw_chat_log`**: `raw/` is the compile's *input*, so logging "your compile failed" there
+  would have the next compile ingest it as that day's diary content.
 - **`wiki-AGENTS.md` is a real, portable, committed copy of the wiki vault's operating rules**
   (ingest/query/lint — read by Claude Code, or another AI coding agent, running *inside* that vault;
   this bot's Python code never reads it). Unlike everything else that touches the wiki, this file is

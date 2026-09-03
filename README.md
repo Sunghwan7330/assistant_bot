@@ -47,7 +47,10 @@
 12. **LLM 프로바이더 선택 (Gemini / Claude)**
     * `LLM_PROVIDER` 환경변수 하나로 Google Gemini와 Claude API(`llm_providers.py`) 사이를 전환합니다. `process_user_message`/`evaluate_proactive_checkin`/`generate_daily_note_markdown` 등 나머지 코드는 어느 쪽을 쓰는지 몰라도 되게 분리돼 있습니다.
 
-13. **필요할 때만 실제로 과거 기록을 열어보는 멀티턴 tool use (`bot_tools.py`)**
+13. **LLM Wiki 갱신 실패 감지 (`wiki_health.py`)**
+    * 위키 갱신은 볼트의 02:00 cron이 담당하는데, 실패해도 조용히 넘어갑니다(`claude -p`가 API 오류에도 종료 코드 0을 냅니다). 매일 09:05에 ① `wiki/log.md`의 ingest 커서가 어제까지 와 있는지 ② 오늘자 compile 로그가 정상 종료됐는지를 확인해, 문제가 있으면 텔레그램으로 알립니다. 위키가 멈추면 체크인이 참고하는 일정·기념일과 과거 검색 결과가 같이 낡기 때문입니다.
+
+14. **필요할 때만 실제로 과거 기록을 열어보는 멀티턴 tool use (`bot_tools.py`)**
     * "8월 15일 일기 알려줘" 같은 요청엔 `read_daily_note`/`read_wiki_page` 도구를, "지난번에 간 그 식당" 같이 날짜를 모르는 요청엔 `search_memory` 도구를 LLM이 직접 호출해서 실제 파일을 읽고 답합니다. 도구가 필요 없는 평범한 메시지는 지금까지처럼 한 번의 호출로 끝나서 속도/비용 변화가 없고, Gemini/Claude 양쪽 다 동일한 도구 스펙을 공유합니다.
 
 ---
@@ -63,6 +66,7 @@ telegram_assistant_bot/
 ├── bot_tools.py          # Gemini/Claude 공용 tool 스펙 + 실행 디스패처 (read_daily_note, read_wiki_page, search_memory)
 ├── obsidian_writer.py    # 옵시디언 마크다운 일기/raw 로그 저장 + read_daily_note, search_daily_notes
 ├── wiki_reader.py        # LLM Wiki 읽기 전용 참조 (프로필, 파일명/내용 검색, read_wiki_page)
+├── wiki_health.py        # LLM Wiki 갱신 실패 감지 (커서 지연 / compile 로그 오류)
 ├── scheduler.py          # APScheduler 기반 정기 체크포인트 및 자정 일기 트리거
 ├── bot.py                # 텔레그램 봇 이벤트 핸들러 및 에러 처리
 ├── logger.py             # 일간 회전 로깅 및 텔레그램 에러 알림 핸들러
