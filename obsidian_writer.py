@@ -1,8 +1,10 @@
+import glob
 import os
 import re
 from datetime import datetime
-from typing import Optional
+from typing import Any, Dict, List, Optional
 from config import OBSIDIAN_VAULT_PATH
+from logger import logger
 
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
@@ -68,3 +70,56 @@ def read_daily_note(date_str: str) -> Optional[str]:
         return None
     with open(file_path, "r", encoding="utf-8") as f:
         return f.read()
+
+
+def search_daily_notes(
+    keyword: str,
+    max_results: int = 20,
+    max_per_note: int = 3,
+    max_line_chars: int = 300,
+) -> List[Dict[str, Any]]:
+    """
+    Daily Notes 전체를 키워드로 훑어 매칭된 줄을 최근 날짜부터 돌려준다.
+    위키 내용 검색(wiki_reader.search_wiki_content)이 한 건도 못 찾았을 때만 쓰는
+    폴백 — 위키는 새벽 compile 기준이라 오늘·어제 일이 아직 안 들어가 있고, 그
+    구멍을 여기서 메운다 (조합/폴백 판단은 bot_tools._search_memory에 있다).
+
+    파일명이 YYYY-MM-DD라 역순 정렬이 곧 최신순이다. 위키와 달리 여긴 날짜별 원본이라
+    같은 내용이 여러 날에 반복되므로, 오래된 것부터 채워 상한을 소진하면 정작 사용자가
+    궁금해하는 최근 기록이 잘려나간다.
+    """
+    if not keyword:
+        return []
+
+    needle = keyword.strip().lower()
+    if not needle:
+        return []
+
+    daily_notes_dir = os.path.join(OBSIDIAN_VAULT_PATH, "Daily Notes")
+    if not os.path.isdir(daily_notes_dir):
+        return []
+
+    results: List[Dict[str, Any]] = []
+    for path in sorted(glob.glob(os.path.join(daily_notes_dir, "*.md")), reverse=True):
+        date_str = os.path.basename(path)[:-3]
+        if not is_valid_date_str(date_str):
+            continue
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                lines = f.read().splitlines()
+        except OSError as e:
+            logger.warning(f"[Daily Note] {path} 읽기 실패: {e}")
+            continue
+
+        note_hits = 0
+        for line in lines:
+            if needle not in line.lower():
+                continue
+            results.append({"date": date_str, "line": line.strip()[:max_line_chars]})
+            note_hits += 1
+            if note_hits >= max_per_note or len(results) >= max_results:
+                break
+        if len(results) >= max_results:
+            break
+
+    return results

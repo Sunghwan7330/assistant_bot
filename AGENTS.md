@@ -95,24 +95,50 @@ Things a fresh read of the individual files won't make obvious:
   provider means adding one more class with that interface and one more branch in `get_provider()`
   — nothing else changes.
 - **`process_user_message` uses real multi-turn tool use, not just injected context.** `bot_tools.py`
-  declares two tools (`read_daily_note(date)`, `read_wiki_page(path)`) in one provider-neutral JSON
-  Schema-ish spec (`TOOL_SPECS`) that both providers translate to their own tool-call format, and one
-  dispatcher (`execute_tool`) that both call back into. When the model doesn't need to look anything
-  up (the common case — logging today's events), it answers in a single turn, same cost as before;
-  when it does (e.g. "8월 15일 일기 알려줘"), `generate_with_tools` loops (bounded by `max_rounds`,
-  default 3) calling `execute_tool` and feeding the result back until the model returns final text.
-  `execute_tool` never raises — a failure becomes a text result the model can react to (e.g. "그 날짜엔
-  기록이 없습니다"), because a raised exception would break the loop with no way to recover.
-  `read_daily_note`/`read_wiki_page` themselves live in `obsidian_writer.py`/`wiki_reader.py` next to
-  the other file-access functions, not in `bot_tools.py` — that file only holds the schema and the
-  dispatch. Both reject path-traversal-ish input (`read_daily_note` via a strict `YYYY-MM-DD` regex,
-  `read_wiki_page` via `os.path.realpath` + a `WIKI_DIR`-prefix check) since the arguments are
-  LLM-supplied. **The exact Gemini function-calling response shape does not match the SDK's own
+  declares three tools (`read_daily_note(date)`, `read_wiki_page(path)`, `search_memory(keyword)`) in
+  one provider-neutral JSON Schema-ish spec (`TOOL_SPECS`) that both providers translate to their own
+  tool-call format, and one dispatcher (`execute_tool`) that both call back into. When the model
+  doesn't need to look anything up (the common case — logging today's events), it answers in a single
+  turn, same cost as before; when it does (e.g. "8월 15일 일기 알려줘"), `generate_with_tools` loops
+  (bounded by `max_rounds`, default 3) calling `execute_tool` and feeding the result back until the
+  model returns final text. `execute_tool` never raises — a failure becomes a text result the model
+  can react to (e.g. "그 날짜엔 기록이 없습니다"), because a raised exception would break the loop with
+  no way to recover. The file access itself lives in `obsidian_writer.py`/`wiki_reader.py` next to the
+  other file-access functions, not in `bot_tools.py` — that file only holds the schema and the
+  dispatch (plus `_search_memory`, the one piece of logic that genuinely spans both modules; see the
+  next bullet). The two path-taking tools reject path-traversal-ish input (`read_daily_note` via a
+  strict `YYYY-MM-DD` regex, `read_wiki_page` via `os.path.realpath` + a `WIKI_DIR`-prefix check)
+  since the arguments are LLM-supplied; `search_memory` takes a keyword, so it has no path to abuse.
+  **The exact Gemini function-calling response shape does not match the SDK's own
   published README example** (confirmed by hitting both live): `response.function_calls[0]` is
   already the `FunctionCall` object (`.name`/`.args` directly, not nested under `.function_call`),
   and the function-response turn must use `Content(role="user", ...)` — `role="tool"` from the docs
   is rejected with a 400. Don't "fix" these back to match the docs without testing against the real
   API first.
+- **`search_memory(keyword)` is wiki-first with a Daily-Notes fallback, and the fallback decision is
+  made in code, not by the model.** `bot_tools._search_memory` calls `wiki_reader.search_wiki_content`
+  first and falls back to `obsidian_writer.search_daily_notes` only when the wiki returns **zero**
+  hits; results are labelled `[위키]`/`[일기]` so the model knows which it got. Deciding in code — vs.
+  handing the model two separate search tools and telling it "wiki first, notes if that's not enough"
+  — costs no extra tool round (which matters against `max_rounds=3`) and makes the same question take
+  the same path every time, so it's testable. The mechanical "zero hits" rule is enough because the
+  situation that actually needs the fallback *is* the zero-hit one: the wiki is only rebuilt by that
+  other project's 02:00 cron, so today's and often yesterday's events simply aren't in it yet. The
+  other case — the wiki hit something but the model wants more detail — needs no fallback, since wiki
+  hits carry dates (`8/26 탕볶밥으로 점심`) and the model can just call `read_daily_note` next.
+- **Three things in `search_wiki_content` look like bugs but are deliberate.** (1) It uses its own
+  exclusion set (`_CONTENT_SEARCH_EXCLUDED`), *not* `search_wiki`'s `_EXCLUDED_FILENAMES`, and the
+  two are near-opposites on purpose — `_index.md`/`index.md` are useless for filename matching but are
+  the single most valuable files for content search (`places/_index.md` alone summarises every place
+  with dates, menus and companions), while `log.md` (ingest chronicle, a third of the wiki, matches
+  almost every keyword) and `나.md` (already injected verbatim into every prompt as `wiki_profile`)
+  are pure noise here. (2) It matches the **filename as well as** the body, even though every real
+  wiki page currently opens with `# <title>` and would be found by body matching anyway — that
+  convention belongs to the other project, not this one, so don't lean on it. (3) For a very long
+  matched line it returns windows around the **last** occurrences, not the first: the only lines that
+  long are append-ordered chronicles (`index.md`'s 현황 is a single ~5,000-char line), so the tail is
+  the recent end — searching `드라마` used to surface only "9/7 시청 중(6화)" while the 9/9 완결 sat
+  further along the same line.
 - **Prompts are data, not code.** `prompts/*.md` are loaded at runtime (`config.get_prompt`) and
   filled in with a trivial `{placeholder}` string-replace (`llm_engine.render_template` — not
   Jinja, no escaping, no conditionals). To change bot behavior/tone/output format, edit the `.md`
