@@ -1,7 +1,7 @@
 from datetime import datetime
 from functools import wraps
 from telegram import Update
-from telegram.error import NetworkError, TimedOut
+from telegram.error import Conflict, NetworkError, TimedOut
 from telegram.ext import (
     Application,
     CommandHandler,
@@ -32,6 +32,32 @@ async def is_user_allowed(update: Update) -> bool:
     user_id = str(update.effective_user.id)
     return user_id == str(ALLOWED_TELEGRAM_USER_ID)
 
+USER_FACING_ERROR = "⚠️ 죄송합니다, 요청을 처리하지 못했습니다. 잠시 후 다시 시도해 주세요."
+
+
+async def apologize_safely(update: Update):
+    """
+    핸들러가 실패했을 때 사용자에게 "실패했다"는 사실만이라도 전한다.
+
+    notify_error는 NOTIFY_ERRORS_TO_TELEGRAM이 꺼져 있으면(기본값, .env에 키조차
+    없다) 로그만 남긴다. 그래서 그것만 믿으면 사용자는 메시지를 보내놓고 아무 응답도
+    못 받은 채 왜인지도 모르게 된다 — 2026-09-04 20:26 "Handle message error:
+    httpx.ConnectError"가 정확히 그랬다. 기술적 원문은 운영자용 스위치에 맡기고,
+    여기서는 사람이 읽을 문장 하나만 보낸다.
+
+    애초에 전송이 안 돼서 여기까지 온 경우(NetworkError 등)에는 이 사과도 실패한다.
+    reply_safely가 이미 재시도를 하므로 그래도 안 되면 더 할 수 있는 게 없고, 여기서
+    예외가 다시 튀면 guarded의 except 밖으로 새어나가버리므로 반드시 삼킨다.
+    """
+    message = getattr(update, "message", None)
+    if message is None:
+        return
+    try:
+        await reply_safely(message, USER_FACING_ERROR, parse_mode=None)
+    except Exception as e:
+        logger.warning(f"[오류 안내 전송 실패]: {e}")
+
+
 def guarded(label: str):
     """
     커맨드/메시지 핸들러 5개(start/help/summary/make_daily_note/handle_message)가
@@ -49,7 +75,9 @@ def guarded(label: str):
                     return
                 await handler(update, context)
             except Exception as e:
-                await notify_error(context.application, update.effective_chat.id, f"{label}: {e}")
+                chat = update.effective_chat
+                await notify_error(context.application, chat.id if chat else None, f"{label}: {e}")
+                await apologize_safely(update)
         return wrapper
     return decorator
 
@@ -199,6 +227,14 @@ async def global_error_handler(update: object, context: ContextTypes.DEFAULT_TYP
     error = context.error
     if isinstance(error, (NetworkError, TimedOut)):
         logger.warning(f"[Network hiccup during polling, PTB will auto-retry]: {error}")
+        return
+
+    if isinstance(error, Conflict):
+        # 텔레그램 서버가 이전 getUpdates 연결을 아직 붙들고 있을 때 나는 에러.
+        # 로그상 2026-08-27 ~ 09-12에 5번 났는데 매번 봇은 그대로 살아서 이후
+        # 메시지를 정상 처리했다(예: 09-12 08:00 Conflict -> 10:54 fact 추출).
+        # 사용자가 할 수 있는 일도, 봇이 해야 할 일도 없으므로 알리지 않는다.
+        logger.warning(f"[Conflict during polling, PTB will resume]: {error}")
         return
 
     logger.error("Unhandled exception", exc_info=error)

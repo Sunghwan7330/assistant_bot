@@ -119,6 +119,19 @@ async def _send_to_user(text: str, parse_mode: str = None) -> None:
     await send_long_message(_send, text, parse_mode=parse_mode)
 
 
+async def _notify_user_safely(text: str) -> None:
+    """
+    이미 실패를 처리하는 중(except 블록)에 사용자에게 안내를 보낸다. 여기서 또
+    예외가 나면 job의 except 밖으로 새어나가 APScheduler 로그에만 남으므로 삼킨다.
+    """
+    if not telegram_app or not target_chat_id:
+        return
+    try:
+        await _send_to_user(text, parse_mode=None)
+    except Exception as e:
+        logger.warning(f"[오류 안내 전송 실패]: {e}")
+
+
 async def run_proactive_checkin_job(topic: str):
     if not telegram_app or not target_chat_id:
         logger.info(f"[Scheduler]: Target chat_id not set yet. Skipping checkin: {topic}")
@@ -143,11 +156,10 @@ async def run_proactive_checkin_job(topic: str):
         await notify_error(telegram_app, target_chat_id, f"Proactive Checkin Job Error: {e}")
 
 async def run_midnight_daily_note_job():
+    # date_str은 try 밖에서 만든다 — 실패 안내 문구에 날짜를 넣어야 하는데,
+    # try 안에서 만들면 except에서 아직 바인딩 안 된 이름일 수 있다.
+    date_str = (datetime.now() - timedelta(days=1)).strftime("%Y-%m-%d")
     try:
-        # Yesterday's date
-        yesterday = datetime.now() - timedelta(days=1)
-        date_str = yesterday.strftime("%Y-%m-%d")
-        
         today_facts = get_today_facts(date_str)
         chat_logs = get_today_chat_logs(date_str)
         
@@ -170,6 +182,13 @@ async def run_midnight_daily_note_job():
             await _send_to_user(header + markdown_content, parse_mode=None)
     except Exception as e:
         await notify_error(telegram_app, target_chat_id, f"Midnight Daily Note Job Error: {e}")
+        # 이 봇의 본 산출물이다. 실패하면 사용자는 아침에 일기가 안 온 것만 보고
+        # 이유를 알 수 없으므로, 기술 원문(notify_error, 기본값 꺼짐)과 별개로
+        # 사람이 읽을 안내와 복구 방법을 항상 보낸다.
+        await _notify_user_safely(
+            f"⚠️ {date_str} 일기를 자동으로 만들지 못했습니다.\n"
+            f"수집된 일과는 그대로 남아 있으니 /make_daily_note 로 다시 만들 수 있습니다."
+        )
 
 async def run_wiki_health_check_job():
     """

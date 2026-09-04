@@ -252,3 +252,44 @@ async def test_reminder_marks_sent_then_records_and_uses_plain_text(monkeypatch)
     assert sent["parse_mode"] is None
     assert marked == [5]
     assert saved_chat and saved_raw
+
+
+async def test_midnight_job_failure_tells_user_how_to_recover(monkeypatch):
+    # 이 봇의 본 산출물이다. 실패하면 사용자는 아침에 일기가 안 온 것만 보고 이유를
+    # 알 수 없으므로, notify_error(기본값 꺼짐)와 별개로 안내가 나가야 한다.
+    save_today_fact("2026-08-18", "테스트 사실")
+
+    async def boom(date_str, today_facts, chat_logs):
+        raise RuntimeError("provider 폭발")
+
+    monkeypatch.setattr(scheduler, "generate_daily_note_markdown", boom)
+    monkeypatch.setattr(scheduler, "notify_error", AsyncMock())
+
+    fake_bot = AsyncMock()
+    monkeypatch.setattr(scheduler, "telegram_app", SimpleNamespace(bot=fake_bot))
+    monkeypatch.setattr(scheduler, "target_chat_id", 999)
+
+    with freeze_time("2026-08-19 00:00:05"):
+        await scheduler.run_midnight_daily_note_job()
+
+    sent = fake_bot.send_message.call_args.kwargs["text"]
+    assert "2026-08-18" in sent          # 어느 날짜가 실패했는지
+    assert "/make_daily_note" in sent    # 사용자가 직접 복구하는 방법
+
+
+async def test_midnight_job_failure_notice_failing_does_not_escape(monkeypatch):
+    save_today_fact("2026-08-18", "테스트 사실")
+
+    async def boom(date_str, today_facts, chat_logs):
+        raise RuntimeError("provider 폭발")
+
+    monkeypatch.setattr(scheduler, "generate_daily_note_markdown", boom)
+    monkeypatch.setattr(scheduler, "notify_error", AsyncMock())
+    monkeypatch.setattr(telegram_utils.asyncio, "sleep", AsyncMock())
+
+    fake_bot = AsyncMock(send_message=AsyncMock(side_effect=NetworkError("끊김")))
+    monkeypatch.setattr(scheduler, "telegram_app", SimpleNamespace(bot=fake_bot))
+    monkeypatch.setattr(scheduler, "target_chat_id", 999)
+
+    with freeze_time("2026-08-19 00:00:05"):
+        await scheduler.run_midnight_daily_note_job()  # 예외가 나면 테스트 실패
