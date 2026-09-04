@@ -122,7 +122,8 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "1. **일상 대화**: 출근, 식사, 약속, 기분 등을 자유롭게 공유해 주세요.\n"
         "2. **과거 소급 일기**: \"어제 OO 만났어\" 라고 말하면 과거 날짜의 일기도 자동 업데이트됩니다.\n"
         "3. **과거 검색**: \"지난번에 간 식당 어디였지?\" 하고 물어보시면 LLM Wiki와 과거 일기를 검색해 드립니다.\n"
-        "4. **스마트 알림**: \"내일 3시에 미팅 알림해줘\" 라고 말해보세요."
+        "4. **스마트 알림**: \"내일 3시에 미팅 알림해줘\" 라고 말해보세요.\n\n"
+        "※ 아직 글만 읽을 수 있습니다. 사진·음성에 캡션을 달아주시면 그 캡션은 기록됩니다."
     )
     await update.message.reply_text(help_text, parse_mode="Markdown")
 
@@ -157,7 +158,16 @@ async def make_daily_note_command(update: Update, context: ContextTypes.DEFAULT_
 
 @guarded("Handle message error")
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user_text = update.message.text
+    await process_text_message(update, update.message.text)
+
+
+async def process_text_message(update: Update, user_text: str):
+    """
+    "사용자가 글로 뭔가 말했다"를 처리하는 본체. handle_message에서 분리한 이유는
+    사진/음성에 달린 캡션도 똑같이 이 경로를 타야 하기 때문이다 — 캡션은 사용자가
+    직접 쓴 문장이라 일반 메시지와 다르게 취급할 이유가 없고, 예전엔 첨부가 달렸다는
+    이유만으로 핸들러 자체가 없어 통째로 사라졌다.
+    """
     chat_id = update.effective_chat.id
     set_target_chat_id(chat_id)
 
@@ -216,6 +226,84 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     save_raw_chat_log(today_date_str, "bot", bot_response)
     await reply_safely(update.message, bot_response)
 
+# 텔레그램 Message 객체에서 첨부 종류를 알아내기 위한 (속성, 한국어 이름) 목록.
+# 순서가 중요하다: video_note/voice는 각각 video/audio 속성과 같이 오지 않지만,
+# 위에서부터 처음 매칭되는 것을 쓰므로 더 구체적인 것을 앞에 둔다.
+_ATTACHMENT_LABELS = (
+    ("voice", "음성 메시지"),
+    ("video_note", "영상 메시지"),
+    ("audio", "오디오 파일"),
+    ("photo", "사진"),
+    ("video", "영상"),
+    ("animation", "GIF"),
+    ("sticker", "스티커"),
+    ("document", "파일"),
+    ("location", "위치"),
+    ("contact", "연락처"),
+    ("poll", "투표"),
+)
+
+
+def describe_attachment(message) -> str:
+    for attr, label in _ATTACHMENT_LABELS:
+        if getattr(message, attr, None):
+            return label
+    return "이 형식의 메시지"
+
+
+@guarded("Handle non-text message error")
+async def handle_non_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """
+    사진/음성/스티커/파일 등 텍스트가 아닌 메시지. 예전엔 핸들러가
+    `filters.TEXT & ~filters.COMMAND` 하나뿐이라 이런 메시지는 저장도 응답도 없이
+    그냥 사라졌다 — 사용자 입장에선 봇이 죽은 것과 구분이 안 된다.
+
+    캡션이 달려 있으면 그 캡션은 사용자가 직접 쓴 문장이므로 일반 메시지와 똑같이
+    처리한다 (사진 + "오늘 점심" 캡션이 통째로 버려지던 게 제일 아까웠다). 캡션은
+    그대로 넘긴다 — "[사진]" 같은 꼬리표를 붙이면 그게 raw/를 거쳐 위키에 그대로
+    적힌다.
+
+    캡션이 없으면 아무것도 기록하지 않고 못 읽는다는 사실만 알린다. "사진 1장 받음"
+    같은 자리표시자를 raw/에 남기면 위키 compile이 그걸 그날의 일과로 적어 넣는데,
+    내용이 없는 기록은 일기에 도움이 안 된다.
+    """
+    message = update.message
+    if message is None:
+        return
+
+    set_target_chat_id(update.effective_chat.id)
+
+    caption = (message.caption or "").strip()
+    if caption:
+        await process_text_message(update, caption)
+        return
+
+    kind = describe_attachment(message)
+    await reply_safely(
+        message,
+        f"⚠️ 아직 {kind}는 읽지 못합니다. 기록하고 싶은 내용을 글로 적어주시면 담아둘게요.",
+        parse_mode=None,
+    )
+
+
+@guarded("Unknown command error")
+async def unknown_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """
+    등록되지 않은 /명령어. 예전엔 어떤 핸들러도 매칭되지 않아 조용히 무시됐고,
+    오타 하나에 봇이 먹통이 된 것처럼 보였다. 반드시 모든 CommandHandler 뒤에
+    등록해야 한다 (PTB는 같은 group 안에서 처음 매칭된 핸들러 하나만 실행한다).
+    """
+    await reply_safely(
+        update.message,
+        "❓ 모르는 명령어입니다.\n\n"
+        "/summary — 오늘 수집된 일과 요약\n"
+        "/make_daily_note — 지금 즉시 오늘 일기 생성\n"
+        "/help — 도움말\n\n"
+        "명령어가 아니어도 그냥 편하게 말씀하시면 기록해 드립니다.",
+        parse_mode=None,
+    )
+
+
 async def global_error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
     """
     Catches exceptions that escape individual handlers/jobs (e.g. errors raised
@@ -255,6 +343,15 @@ def build_bot_app() -> Application:
     app.add_handler(CommandHandler("summary", summary_command))
     app.add_handler(CommandHandler("make_daily_note", make_daily_note_command))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
+    # 위 CommandHandler들 다음에 와야 한다 — 같은 group에서는 처음 매칭된 핸들러만
+    # 실행되므로, 이게 앞에 있으면 /help까지 "모르는 명령어"가 되어버린다.
+    app.add_handler(MessageHandler(filters.COMMAND, unknown_command))
+    # 남은 전부(사진/음성/스티커/파일...). StatusUpdate(입장/퇴장 알림 등)는 사용자가
+    # 보낸 메시지가 아니므로 제외한다.
+    app.add_handler(MessageHandler(
+        ~filters.COMMAND & ~filters.TEXT & ~filters.StatusUpdate.ALL,
+        handle_non_text_message,
+    ))
     app.add_error_handler(global_error_handler)
 
     return app

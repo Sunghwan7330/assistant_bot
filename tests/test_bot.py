@@ -316,3 +316,128 @@ async def test_unexpected_polling_error_still_reports(monkeypatch):
     await bot.global_error_handler(_FakeUpdate("아무 말"), context)
 
     assert len(notified) == 1
+
+
+# --- 텍스트가 아닌 메시지 / 모르는 명령어 --------------------------------------
+# 예전엔 핸들러가 `filters.TEXT & ~filters.COMMAND` 하나뿐이라 사진·음성·스티커와
+# 오타 명령어가 저장도 응답도 없이 사라졌다 — 사용자에겐 봇이 죽은 것과 똑같이 보인다.
+
+
+class _FakeAttachmentMessage(_FakeMessage):
+    def __init__(self, caption=None, **attachments):
+        super().__init__(text=None)
+        self.caption = caption
+        for name, value in attachments.items():
+            setattr(self, name, value)
+
+
+class _FakeAttachmentUpdate(_FakeUpdate):
+    def __init__(self, caption=None, user_id=111, chat_id=222, **attachments):
+        super().__init__(text=None, user_id=user_id, chat_id=chat_id)
+        self.message = _FakeAttachmentMessage(caption=caption, **attachments)
+
+
+async def test_photo_with_caption_is_processed_like_a_normal_message(monkeypatch):
+    # 사진 + "오늘 점심 탕볶밥" 캡션이 통째로 버려지던 게 제일 아까웠다. 캡션은
+    # 사용자가 직접 쓴 문장이므로 일반 메시지와 똑같은 경로를 타야 한다.
+    monkeypatch.setattr(bot, "ALLOWED_TELEGRAM_USER_ID", "")
+    seen = {}
+
+    async def fake_process(user_text, history, facts, date_str):
+        seen["text"] = user_text
+        return {"response_text": "기록했습니다", "target_date": date_str,
+                "extracted_facts": ["점심으로 탕볶밥"], "reminder_intent": None}
+
+    monkeypatch.setattr(bot, "process_user_message", fake_process)
+
+    update = _FakeAttachmentUpdate(caption="오늘 점심 탕볶밥", photo=["file_id"])
+    with freeze_time("2026-08-19 12:40:00"):
+        await bot.handle_non_text_message(update, _FakeContext())
+
+    # 캡션은 그대로 넘어가야 한다 — "[사진]" 같은 꼬리표를 붙이면 raw/를 거쳐
+    # 위키에 그 꼬리표까지 적힌다.
+    assert seen["text"] == "오늘 점심 탕볶밥"
+    assert "점심으로 탕볶밥" in get_today_facts("2026-08-19")
+
+
+async def test_attachment_without_caption_is_answered_but_not_recorded(monkeypatch):
+    # "사진 1장 받음" 같은 자리표시자를 raw/에 남기면 위키 compile이 그걸 그날의
+    # 일과로 적어 넣는다. 내용 없는 기록은 일기에 도움이 안 되므로 남기지 않는다.
+    monkeypatch.setattr(bot, "ALLOWED_TELEGRAM_USER_ID", "")
+    saved_raw = []
+    monkeypatch.setattr(bot, "save_raw_chat_log", lambda *a: saved_raw.append(a))
+
+    update = _FakeAttachmentUpdate(voice=object())
+    await bot.handle_non_text_message(update, _FakeContext())
+
+    reply = update.message.reply_text.call_args.args[0]
+    assert "음성 메시지" in reply
+    assert saved_raw == []
+
+
+async def test_attachment_kind_is_named_specifically():
+    assert bot.describe_attachment(_FakeAttachmentMessage(voice=object())) == "음성 메시지"
+    assert bot.describe_attachment(_FakeAttachmentMessage(sticker=object())) == "스티커"
+    assert bot.describe_attachment(_FakeAttachmentMessage(document=object())) == "파일"
+    assert bot.describe_attachment(_FakeAttachmentMessage()) == "이 형식의 메시지"
+
+
+async def test_unknown_command_lists_the_real_ones(monkeypatch):
+    monkeypatch.setattr(bot, "ALLOWED_TELEGRAM_USER_ID", "")
+
+    update = _FakeUpdate("/sumary")
+    await bot.unknown_command(update, _FakeContext())
+
+    reply = update.message.reply_text.call_args.args[0]
+    assert "/summary" in reply and "/make_daily_note" in reply and "/help" in reply
+
+
+def test_unknown_command_handler_is_registered_after_the_real_commands(monkeypatch):
+    # PTB는 같은 group에서 처음 매칭된 핸들러 하나만 실행한다. 이 순서가 뒤집히면
+    # /help까지 "모르는 명령어"가 되어버린다.
+    monkeypatch.setattr(bot, "TELEGRAM_BOT_TOKEN", "123:fake-token-for-builder")
+    app = bot.build_bot_app()
+    callbacks = [h.callback for h in app.handlers[0]]
+
+    assert callbacks.index(bot.help_command) < callbacks.index(bot.unknown_command)
+    assert callbacks.index(bot.make_daily_note_command) < callbacks.index(bot.unknown_command)
+    assert callbacks.index(bot.handle_message) < callbacks.index(bot.handle_non_text_message)
+
+
+def test_each_message_kind_matches_exactly_one_handler():
+    """
+    `~filters.COMMAND & ~filters.TEXT & ~filters.StatusUpdate.ALL`은 조용히 과·소
+    매칭되기 쉬운 조합이라(빠뜨리면 메시지가 사라지고, 넘치면 텍스트를 가로챈다)
+    실제 telegram.Message 객체로 라우팅을 고정해둔다.
+    """
+    from datetime import datetime as _dt
+
+    from telegram import Chat, Message, MessageEntity, PhotoSize, Sticker, Update, User, Voice
+    from telegram.ext import filters
+
+    chat, user = Chat(id=1, type="private"), User(id=1, is_bot=False, first_name="t")
+
+    def _upd(**kwargs):
+        msg = Message(message_id=1, date=_dt.now(), chat=chat, from_user=user, **kwargs)
+        return Update(update_id=1, message=msg)
+
+    photo = [PhotoSize(file_id="a", file_unique_id="a", width=1, height=1)]
+    cases = {
+        "text": (_upd(text="안녕"), "text"),
+        "command": (_upd(text="/help", entities=[MessageEntity(type="bot_command", offset=0, length=5)]), "command"),
+        "photo": (_upd(photo=photo), "other"),
+        "photo_with_caption": (_upd(photo=photo, caption="점심"), "other"),
+        "voice": (_upd(voice=Voice(file_id="v", file_unique_id="v", duration=3)), "other"),
+        "sticker": (_upd(sticker=Sticker(file_id="s", file_unique_id="s", width=1, height=1,
+                                         is_animated=False, is_video=False, type="regular")), "other"),
+        "status_update": (_upd(new_chat_members=[user]), "none"),
+    }
+    matchers = {
+        "text": filters.TEXT & ~filters.COMMAND,
+        "command": filters.COMMAND,
+        "other": ~filters.COMMAND & ~filters.TEXT & ~filters.StatusUpdate.ALL,
+    }
+
+    for name, (update, expected) in cases.items():
+        matched = [key for key, f in matchers.items() if f.check_update(update)]
+        assert matched == ([expected] if expected != "none" else []), f"{name}: {matched}"
