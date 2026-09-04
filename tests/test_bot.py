@@ -12,7 +12,7 @@ from unittest.mock import AsyncMock
 import os
 import pytest
 from freezegun import freeze_time
-from telegram.error import NetworkError
+from telegram.error import Conflict, NetworkError
 
 import bot
 import config
@@ -57,6 +57,7 @@ class _FakeUpdate:
 class _FakeContext:
     def __init__(self):
         self.application = None
+        self.error = None
 
 
 async def test_handle_message_saves_new_fact_and_replies(monkeypatch):
@@ -187,11 +188,13 @@ async def test_handle_message_recovers_from_processing_exception(monkeypatch):
     monkeypatch.setattr(bot, "process_user_message", fake_process)
 
     update = _FakeUpdate("아무 말")
-    # 예외가 handle_message 밖으로 새어나가면 안 된다 (notify_error가 잡아서 처리).
+    # 예외가 handle_message 밖으로 새어나가면 안 되고(guarded가 잡는다), 사용자는
+    # 침묵 대신 실패했다는 안내를 받아야 한다.
     with freeze_time("2026-08-19 09:00:00"):
         await bot.handle_message(update, _FakeContext())
 
-    update.message.reply_text.assert_not_awaited()
+    update.message.reply_text.assert_awaited()
+    assert update.message.reply_text.call_args.args[0] == bot.USER_FACING_ERROR
 
 
 async def test_reply_safely_forwards_to_message_reply_text():
@@ -233,3 +236,83 @@ async def test_make_daily_note_command_sends_full_content_without_truncating(mon
 
     all_sent_text = "".join(call.args[0] for call in update.message.reply_text.call_args_list)
     assert long_content in all_sent_text  # 어디에도 잘리지 않고 전부 전달됨
+
+
+# --- 핸들러 실패를 사용자에게 알리기 ------------------------------------------
+# notify_error는 NOTIFY_ERRORS_TO_TELEGRAM이 꺼져 있으면(기본값) 로그만 남긴다.
+# 그것만 믿던 시절엔 사용자가 메시지를 보내고 아무 응답도 못 받았다
+# (2026-09-04 20:26 "Handle message error: httpx.ConnectError").
+
+
+async def test_command_failure_tells_the_user_even_with_notifications_off(monkeypatch):
+    monkeypatch.setattr(bot, "ALLOWED_TELEGRAM_USER_ID", "")
+    monkeypatch.setattr(config, "NOTIFY_ERRORS_TO_TELEGRAM", False, raising=False)
+
+    def boom(date_str):
+        raise RuntimeError("DB 폭발")
+
+    monkeypatch.setattr(bot, "get_today_facts", boom)
+
+    update = _FakeUpdate("/summary")
+    await bot.summary_command(update, _FakeContext())
+
+    assert update.message.reply_text.call_args.args[0] == bot.USER_FACING_ERROR
+    assert update.message.reply_text.call_args.kwargs["parse_mode"] is None
+
+
+async def test_apology_failure_does_not_escape(monkeypatch):
+    # 애초에 전송이 안 돼서 실패한 경우엔 사과도 실패한다. 그 예외가 guarded 밖으로
+    # 새어나가면 PTB의 global_error_handler까지 올라가므로 반드시 삼켜야 한다.
+    monkeypatch.setattr(bot, "ALLOWED_TELEGRAM_USER_ID", "")
+    monkeypatch.setattr(telegram_utils.asyncio, "sleep", AsyncMock())
+
+    async def fake_process(*args, **kwargs):
+        raise RuntimeError("provider 폭발")
+
+    monkeypatch.setattr(bot, "process_user_message", fake_process)
+
+    update = _FakeUpdate("아무 말")
+    update.message.reply_text = AsyncMock(side_effect=NetworkError("연결 끊김"))
+
+    with freeze_time("2026-08-19 09:00:00"):
+        await bot.handle_message(update, _FakeContext())  # 예외가 나면 테스트 실패
+
+
+async def test_update_without_message_is_not_apologized_to(monkeypatch):
+    # 편집된 메시지나 채널 포스트처럼 update.message가 없는 업데이트도 있다.
+    monkeypatch.setattr(bot, "ALLOWED_TELEGRAM_USER_ID", "")
+
+    update = _FakeUpdate("아무 말")
+    update.message = None
+
+    await bot.apologize_safely(update)  # AttributeError 없이 조용히 끝나야 한다
+
+
+async def test_polling_conflict_is_logged_but_not_reported_to_user(monkeypatch):
+    # Conflict는 2026-08-27~09-12에 5번 났고 매번 봇이 그대로 살아남아 이후 메시지를
+    # 정상 처리했다. 사용자가 할 수 있는 일이 없으므로 알리지 않는다.
+    notified = []
+    monkeypatch.setattr(bot, "notify_error", AsyncMock(side_effect=lambda *a: notified.append(a)))
+
+    context = _FakeContext()
+    context.error = Conflict("terminated by other getUpdates request")
+
+    await bot.global_error_handler(_FakeUpdate("아무 말"), context)
+
+    assert notified == []
+
+
+async def test_unexpected_polling_error_still_reports(monkeypatch):
+    notified = []
+
+    async def fake_notify(*args):
+        notified.append(args)
+
+    monkeypatch.setattr(bot, "notify_error", fake_notify)
+
+    context = _FakeContext()
+    context.error = RuntimeError("예상 못 한 것")
+
+    await bot.global_error_handler(_FakeUpdate("아무 말"), context)
+
+    assert len(notified) == 1

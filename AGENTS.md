@@ -94,11 +94,30 @@ Things a fresh read of the individual files won't make obvious:
   `**`) because `_send_to_user` sends it with `parse_mode=None`; the old `**[알림]**` literally
   rendered the asterisks.
 - **`bot.py`'s `guarded(label)` decorator wraps every command/message handler** so the
-  "check `is_user_allowed` → run the handler → on any exception call `notify_error`" shell exists in
+  "check `is_user_allowed` → run the handler → on any exception report it" shell exists in
   exactly one place instead of being copy-pasted into all five handlers. `label` is the exact prefix
   `notify_error` used to hardcode per handler (e.g. `"Handle message error"`) — kept as-is so log
   greps don't break. A new handler needs `@guarded("...")` and nothing else to get the same auth
   check and error handling as the rest.
+- **Telling the operator and telling the user are two different paths, and only one of them is
+  switchable.** `logger.notify_error` is the *operator* path: it always logs, and reaches Telegram
+  only when `NOTIFY_ERRORS_TO_TELEGRAM` is on — which it is not by default, and the key wasn't even
+  in `.env.example`. For a long time that was the only thing a failed handler did, so a failure meant
+  the user sent a message and got **nothing back, with no way to tell** (2026-09-04 20:26
+  `Handle message error: httpx.ConnectError`). So `guarded` now also calls `bot.apologize_safely`,
+  which is *not* gated by the switch: one plain-Korean sentence (`bot.USER_FACING_ERROR`) to whoever
+  is waiting. `scheduler.run_midnight_daily_note_job` has the same split via
+  `scheduler._notify_user_safely` — the daily note is the bot's actual product, so its failure names
+  the date and points at `/make_daily_note`. Both "safely" helpers swallow their own send failures on
+  purpose: they run from inside an `except`, the original failure is often *itself* a send failure,
+  and an exception escaping there would climb past the handler's own error handling. Keep the switch
+  defaulted off — turning it on adds raw exception text including self-recovering noise.
+- **Polling `Conflict` is logged and deliberately not reported to the user.** `Conflict: terminated
+  by other getUpdates request` fired 5 times between 2026-08-27 and 2026-09-12 and the bot survived
+  every one (e.g. 09-12 08:00 conflict → 10:54 facts extracted normally); Telegram is just still
+  holding a previous long-poll. There is nothing the user can do, so `global_error_handler` treats it
+  like the `NetworkError`/`TimedOut` case: `logger.warning` and return. Don't add a singleton lock on
+  the strength of these log lines alone — check for an actual second process first.
 
 - **The LLM provider is swappable, and `llm_engine.py` doesn't know which one is active.**
   `llm_providers.get_provider()` picks `GeminiProvider` or `ClaudeProvider` based on `LLM_PROVIDER`
