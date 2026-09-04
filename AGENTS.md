@@ -65,9 +65,10 @@ Things a fresh read of the individual files won't make obvious:
 
 - **`telegram_utils.send_long_message(send_fn, text, parse_mode)` is the one place that knows how
   to deliver a long Telegram message safely**, shared by `bot.py`'s `reply_safely` (wraps
-  `Message.reply_text`) and `scheduler.py`'s midnight daily-note job (wraps `Bot.send_message`) —
-  those two call shapes differ, so the shared function takes a `send_fn(chunk, parse_mode)` callback
-  instead of a `telegram` object directly. It splits text over 4000 chars into multiple messages
+  `Message.reply_text`) and `scheduler.py`'s `_send_to_user` (wraps `Bot.send_message`, and is in
+  turn the single outbound path for all four scheduler jobs) — those two call shapes differ, so the
+  shared function takes a `send_fn(chunk, parse_mode)` callback instead of a `telegram` object
+  directly. It splits text over 4000 chars into multiple messages
   (never truncates), retries once as plain text on `BadRequest` (Markdown parse failure), and retries
   up to twice more on `NetworkError`/`TimedOut` with a short delay. Before this existed, `bot.py`'s
   `make_daily_note_command` and `scheduler.py`'s midnight job each had their own hand-rolled
@@ -76,6 +77,22 @@ Things a fresh read of the individual files won't make obvious:
   still passes `parse_mode=None` (plain text) — LLM-generated markdown sent unescaped through
   Telegram's Markdown parser risks `BadRequest`, so that call site stays formatting-free on purpose;
   don't "fix" it to `Markdown` without checking with the user first.
+- **Scheduler jobs send first and record second, and that order is load-bearing.** The proactive
+  check-in and the reminder queue used to do `save_chat_message` → `save_raw_chat_log` →
+  `bot.send_message`. `raw/` is the wiki compile's *input*, so a failed send left a bot utterance the
+  user never saw sitting in `raw/YYYY-MM-DD.md`, and the next 02:00 compile ingested it as that day's
+  diary content. Worse for reminders: `mark_reminder_sent` came *after* the send too, so a failed
+  send left `is_sent = 0` and the whole thing repeated a minute later — a 30-minute Telegram outage
+  appended the same line to `raw/` 30 times. Now every job `await`s `_send_to_user` first and only
+  records once it returns; `send_long_message` raises when its retries are exhausted, and that
+  exception is what keeps the writes from happening. `check_pending_reminders_job` additionally wraps
+  **each** reminder in its own `try`/`except` (one shared `try` around the `for` meant a failure on
+  the first reminder skipped every other reminder due at the same minute) and orders the writes
+  send → `mark_reminder_sent` → logs, so the narrowest remaining failure window can only cause one
+  duplicate send, never a silent drop. A failed reminder is simply left `is_sent = 0` and retried on
+  the next minute's poll — no separate retry bookkeeping. Reminder text is plain (`⏰ [알림] ...`, no
+  `**`) because `_send_to_user` sends it with `parse_mode=None`; the old `**[알림]**` literally
+  rendered the asterisks.
 - **`bot.py`'s `guarded(label)` decorator wraps every command/message handler** so the
   "check `is_user_allowed` → run the handler → on any exception call `notify_error`" shell exists in
   exactly one place instead of being copy-pasted into all five handlers. `label` is the exact prefix

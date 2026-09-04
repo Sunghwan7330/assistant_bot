@@ -101,6 +101,24 @@ def set_target_chat_id(chat_id: int):
 def get_target_chat_id() -> int:
     return target_chat_id
 
+
+async def _send_to_user(text: str, parse_mode: str = None) -> None:
+    """
+    스케줄 job이 사용자에게 말을 거는 유일한 통로. 네 job(체크인/자정 일기/위키 점검/
+    알림)이 전부 여기를 지나므로 telegram_utils.send_long_message의 보호 — 4000자
+    분할, Markdown 파싱 실패 시 평문 재전송, 네트워크 오류 시 2초 간격 2회 재시도 —
+    를 똑같이 받는다. 예전엔 체크인과 알림만 bot.send_message를 직접 불러서 이 보호를
+    하나도 못 받았다 (로그에 폴링 중 네트워크 끊김이 23건 있으니 실재하는 경로다).
+
+    재시도까지 소진되면 send_long_message가 예외를 올린다 — 호출자는 그걸 그대로
+    전파시켜서 "전송 실패했으면 저장도 하지 않는다"를 지키게 한다.
+    """
+    async def _send(chunk: str, pm):
+        await telegram_app.bot.send_message(chat_id=target_chat_id, text=chunk, parse_mode=pm)
+
+    await send_long_message(_send, text, parse_mode=parse_mode)
+
+
 async def run_proactive_checkin_job(topic: str):
     if not telegram_app or not target_chat_id:
         logger.info(f"[Scheduler]: Target chat_id not set yet. Skipping checkin: {topic}")
@@ -114,9 +132,12 @@ async def run_proactive_checkin_job(topic: str):
         res = await evaluate_proactive_checkin(topic, today_facts, recent_logs)
         if res.get("should_send") and res.get("message_to_send"):
             msg = res["message_to_send"]
+            # 전송이 먼저, 기록이 나중이다. 반대 순서였을 때는 전송이 실패해도
+            # raw/에 이미 적힌 뒤라, 사용자가 본 적도 없는 봇 발언을 다음 02:00
+            # compile이 그날의 일과로 읽어 위키에 적어 넣었다.
+            await _send_to_user(msg)
             save_chat_message("bot", msg)
             save_raw_chat_log(date_str, "bot", msg)
-            await telegram_app.bot.send_message(chat_id=target_chat_id, text=msg)
             logger.info(f"[Scheduler Proactive Sent]: {msg}")
     except Exception as e:
         await notify_error(telegram_app, target_chat_id, f"Proactive Checkin Job Error: {e}")
@@ -146,11 +167,7 @@ async def run_midnight_daily_note_job():
             # 나눠 보내고 네트워크 재시도 보호도 같이 받는다 (handle_message의
             # reply_safely와 동일한 헬퍼).
             header = f"📜 **[{date_str} 옵시디언 일기 완결본]**\n\n"
-
-            async def _send(chunk: str, parse_mode):
-                await telegram_app.bot.send_message(chat_id=target_chat_id, text=chunk, parse_mode=parse_mode)
-
-            await send_long_message(_send, header + markdown_content, parse_mode=None)
+            await _send_to_user(header + markdown_content, parse_mode=None)
     except Exception as e:
         await notify_error(telegram_app, target_chat_id, f"Midnight Daily Note Job Error: {e}")
 
@@ -176,32 +193,48 @@ async def run_wiki_health_check_job():
             logger.info("[Wiki Health]: 위키 갱신 상태 정상.")
             return
 
-        save_chat_message("bot", message)
         # LLM이 만든 문구가 아니라 우리가 만든 문구지만, compile 로그의 원문 에러 메시지가
         # 그대로 섞여 들어오므로(마크다운 특수문자 포함 가능) 평문으로 보낸다.
-        async def _send(chunk: str, parse_mode):
-            await telegram_app.bot.send_message(chat_id=target_chat_id, text=chunk, parse_mode=parse_mode)
-
-        await send_long_message(_send, message, parse_mode=None)
+        await _send_to_user(message, parse_mode=None)
+        save_chat_message("bot", message)
         logger.warning(f"[Wiki Health]: 이상 감지, 사용자에게 알림 — {message.splitlines()[2]}")
     except Exception as e:
         await notify_error(telegram_app, target_chat_id, f"Wiki Health Check Job Error: {e}")
 
 
 async def check_pending_reminders_job():
+    """
+    1분마다 도래한 알림을 보낸다. 순서(전송 -> is_sent 표시 -> 기록)와 알림별
+    try/except 둘 다 의도적이다.
+
+    이전엔 "기록 -> 전송 -> is_sent 표시" 순서에 for문 전체를 감싼 try 하나뿐이라,
+    전송이 한 번 실패하면 (1) 사용자가 못 본 알림이 raw/에 남아 다음 02:00 compile에
+    그날의 일과로 위키에 들어가고, (2) is_sent가 0인 채라 1분 뒤 같은 알림이 또
+    저장되고 또 실패해서, 텔레그램이 30분 끊기면 raw/에 같은 줄이 30개 쌓였으며,
+    (3) 첫 알림에서 튄 예외가 for문을 빠져나가 같은 시각의 나머지 알림까지 통째로
+    건너뛰었다. 전송이 성공해야만 기록하고, 실패는 그 알림 하나만 남긴 채 다음
+    알림으로 넘어간다 — 실패한 알림은 is_sent가 0이니 다음 분에 다시 시도된다.
+
+    _send_to_user가 평문(parse_mode=None)으로 보내므로 문구에 마크다운 기호를 쓰지
+    않는다 — 예전 "⏰ **[알림]**"은 별표가 그대로 화면에 보였다.
+    """
     if not telegram_app or not target_chat_id:
         return
-        
+
+    now_iso = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     try:
-        now_iso = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         due_list = get_due_reminders(now_iso)
-        for rem in due_list:
-            msg = f"⏰ **[알림]** {rem['content']}"
-            date_str = datetime.now().strftime("%Y-%m-%d")
-            save_chat_message("bot", msg)
-            save_raw_chat_log(date_str, "bot", msg)
-            await telegram_app.bot.send_message(chat_id=target_chat_id, text=msg)
-            mark_reminder_sent(rem["id"])
-            logger.info(f"[Reminder Sent]: {rem['content']}")
     except Exception as e:
-        logger.error(f"[Check Reminders Error]: {e}")
+        logger.error(f"[Check Reminders Error]: 알림 큐 조회 실패: {e}")
+        return
+
+    for rem in due_list:
+        msg = f"⏰ [알림] {rem['content']}"
+        try:
+            await _send_to_user(msg, parse_mode=None)
+            mark_reminder_sent(rem["id"])
+            save_chat_message("bot", msg)
+            save_raw_chat_log(datetime.now().strftime("%Y-%m-%d"), "bot", msg)
+            logger.info(f"[Reminder Sent]: {rem['content']}")
+        except Exception as e:
+            logger.error(f"[Check Reminders Error]: 알림 {rem['id']} 전송 실패, 다음 분에 재시도: {e}")
