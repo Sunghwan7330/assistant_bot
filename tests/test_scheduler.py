@@ -7,8 +7,10 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 from freezegun import freeze_time
+from telegram.error import NetworkError
 
 import scheduler
+import telegram_utils
 from database import save_today_fact
 
 
@@ -111,3 +113,142 @@ async def test_wiki_health_job_skips_when_no_target_chat(monkeypatch):
     await scheduler.run_wiki_health_check_job()
 
     assert called == []
+
+
+# --- "전송 성공한 것만 기록한다" 회귀 테스트 ----------------------------------
+# 예전 순서(기록 -> 전송)에서는 전송이 실패해도 raw/에 이미 적힌 뒤였고, raw/는 위키
+# compile의 입력이라 사용자가 본 적 없는 봇 발언이 그날의 일과로 위키에 들어갔다.
+
+
+async def test_proactive_checkin_does_not_record_when_send_fails(monkeypatch):
+    saved_raw, saved_chat = [], []
+    monkeypatch.setattr(scheduler, "save_raw_chat_log", lambda *a: saved_raw.append(a))
+    monkeypatch.setattr(scheduler, "save_chat_message", lambda *a: saved_chat.append(a))
+
+    async def fake_eval(topic, facts, logs):
+        return {"should_send": True, "message_to_send": "점심 뭐 드셨어요?"}
+
+    monkeypatch.setattr(scheduler, "evaluate_proactive_checkin", fake_eval)
+
+    async def boom(text, parse_mode=None):
+        raise NetworkError("텔레그램 연결 끊김")
+
+    monkeypatch.setattr(scheduler, "_send_to_user", boom)
+    monkeypatch.setattr(scheduler, "telegram_app", SimpleNamespace(bot=AsyncMock()))
+    monkeypatch.setattr(scheduler, "target_chat_id", 999)
+    monkeypatch.setattr(scheduler, "notify_error", AsyncMock())
+
+    await scheduler.run_proactive_checkin_job("점심 식사 메뉴 확인")
+
+    assert saved_raw == []   # raw/ = 위키 compile 입력. 안 보낸 말이 절대 들어가면 안 된다
+    assert saved_chat == []
+
+
+async def test_proactive_checkin_records_after_successful_send(monkeypatch):
+    saved_raw, saved_chat = [], []
+    monkeypatch.setattr(scheduler, "save_raw_chat_log", lambda *a: saved_raw.append(a))
+    monkeypatch.setattr(scheduler, "save_chat_message", lambda *a: saved_chat.append(a))
+
+    async def fake_eval(topic, facts, logs):
+        return {"should_send": True, "message_to_send": "점심 뭐 드셨어요?"}
+
+    monkeypatch.setattr(scheduler, "evaluate_proactive_checkin", fake_eval)
+
+    fake_bot = AsyncMock()
+    monkeypatch.setattr(scheduler, "telegram_app", SimpleNamespace(bot=fake_bot))
+    monkeypatch.setattr(scheduler, "target_chat_id", 999)
+
+    await scheduler.run_proactive_checkin_job("점심 식사 메뉴 확인")
+
+    assert fake_bot.send_message.call_args.kwargs["text"] == "점심 뭐 드셨어요?"
+    assert saved_chat and saved_chat[0] == ("bot", "점심 뭐 드셨어요?")
+    assert saved_raw and saved_raw[0][2] == "점심 뭐 드셨어요?"
+
+
+async def test_proactive_checkin_send_goes_through_network_retry(monkeypatch):
+    # 체크인은 예전에 bot.send_message를 직접 불러서 send_long_message의 네트워크
+    # 재시도를 전혀 못 받았다 — 이제 한 번 끊겨도 재시도해서 결국 전달되어야 한다.
+    monkeypatch.setattr(scheduler, "save_raw_chat_log", lambda *a: None)
+    monkeypatch.setattr(scheduler, "save_chat_message", lambda *a: None)
+    monkeypatch.setattr(telegram_utils.asyncio, "sleep", AsyncMock())
+
+    async def fake_eval(topic, facts, logs):
+        return {"should_send": True, "message_to_send": "안녕하세요"}
+
+    monkeypatch.setattr(scheduler, "evaluate_proactive_checkin", fake_eval)
+
+    fake_bot = AsyncMock(send_message=AsyncMock(side_effect=[NetworkError("끊김"), None]))
+    monkeypatch.setattr(scheduler, "telegram_app", SimpleNamespace(bot=fake_bot))
+    monkeypatch.setattr(scheduler, "target_chat_id", 999)
+
+    await scheduler.run_proactive_checkin_job("아침")
+
+    assert fake_bot.send_message.call_count == 2
+
+
+async def test_reminder_send_failure_leaves_it_unsent_and_unrecorded(monkeypatch):
+    # 실패한 알림은 is_sent=0으로 남아 다음 분에 다시 시도되어야 하고, 그 사이
+    # raw/에는 아무것도 쌓이면 안 된다 (예전엔 1분마다 같은 줄이 중복 누적됐다).
+    saved_raw, saved_chat, marked = [], [], []
+    monkeypatch.setattr(scheduler, "get_due_reminders", lambda now: [{"id": 7, "content": "주간업무 작성"}])
+    monkeypatch.setattr(scheduler, "mark_reminder_sent", lambda rid: marked.append(rid))
+    monkeypatch.setattr(scheduler, "save_raw_chat_log", lambda *a: saved_raw.append(a))
+    monkeypatch.setattr(scheduler, "save_chat_message", lambda *a: saved_chat.append(a))
+
+    async def boom(text, parse_mode=None):
+        raise NetworkError("텔레그램 연결 끊김")
+
+    monkeypatch.setattr(scheduler, "_send_to_user", boom)
+    monkeypatch.setattr(scheduler, "telegram_app", SimpleNamespace(bot=AsyncMock()))
+    monkeypatch.setattr(scheduler, "target_chat_id", 999)
+
+    await scheduler.check_pending_reminders_job()
+
+    assert marked == []
+    assert saved_raw == []
+    assert saved_chat == []
+
+
+async def test_reminder_failure_does_not_block_the_other_due_reminders(monkeypatch):
+    # for문 전체를 try 하나로 감쌌던 탓에 첫 알림에서 튄 예외가 같은 시각의
+    # 나머지 알림까지 통째로 건너뛰었다.
+    marked = []
+    monkeypatch.setattr(scheduler, "get_due_reminders", lambda now: [
+        {"id": 1, "content": "실패할 알림"},
+        {"id": 2, "content": "성공할 알림"},
+    ])
+    monkeypatch.setattr(scheduler, "mark_reminder_sent", lambda rid: marked.append(rid))
+    monkeypatch.setattr(scheduler, "save_raw_chat_log", lambda *a: None)
+    monkeypatch.setattr(scheduler, "save_chat_message", lambda *a: None)
+
+    async def flaky(text, parse_mode=None):
+        if "실패할" in text:
+            raise NetworkError("끊김")
+
+    monkeypatch.setattr(scheduler, "_send_to_user", flaky)
+    monkeypatch.setattr(scheduler, "telegram_app", SimpleNamespace(bot=AsyncMock()))
+    monkeypatch.setattr(scheduler, "target_chat_id", 999)
+
+    await scheduler.check_pending_reminders_job()
+
+    assert marked == [2]
+
+
+async def test_reminder_marks_sent_then_records_and_uses_plain_text(monkeypatch):
+    saved_raw, saved_chat, marked = [], [], []
+    monkeypatch.setattr(scheduler, "get_due_reminders", lambda now: [{"id": 5, "content": "주간업무 작성"}])
+    monkeypatch.setattr(scheduler, "mark_reminder_sent", lambda rid: marked.append(rid))
+    monkeypatch.setattr(scheduler, "save_raw_chat_log", lambda *a: saved_raw.append(a))
+    monkeypatch.setattr(scheduler, "save_chat_message", lambda *a: saved_chat.append(a))
+
+    fake_bot = AsyncMock()
+    monkeypatch.setattr(scheduler, "telegram_app", SimpleNamespace(bot=fake_bot))
+    monkeypatch.setattr(scheduler, "target_chat_id", 999)
+
+    await scheduler.check_pending_reminders_job()
+
+    sent = fake_bot.send_message.call_args.kwargs
+    assert sent["text"] == "⏰ [알림] 주간업무 작성"  # 별표가 그대로 보이던 문구 제거
+    assert sent["parse_mode"] is None
+    assert marked == [5]
+    assert saved_chat and saved_raw
