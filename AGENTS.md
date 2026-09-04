@@ -99,6 +99,23 @@ Things a fresh read of the individual files won't make obvious:
   `notify_error` used to hardcode per handler (e.g. `"Handle message error"`) — kept as-is so log
   greps don't break. A new handler needs `@guarded("...")` and nothing else to get the same auth
   check and error handling as the rest.
+- **Every update kind now lands on exactly one handler, and the registration order in
+  `build_bot_app` is what makes that true.** For a long time the only message handler was
+  `filters.TEXT & ~filters.COMMAND`, so photos, voice notes, stickers, files and mistyped commands
+  matched nothing and vanished with no reply and no record — indistinguishable from a dead bot. Three
+  handlers now follow the named `CommandHandler`s, **in this order**: text, then
+  `filters.COMMAND` → `unknown_command`, then `~COMMAND & ~TEXT & ~StatusUpdate.ALL` →
+  `handle_non_text_message`. PTB runs only the first matching handler in a group, so putting the
+  `filters.COMMAND` catch-all before the real commands would turn `/help` into "unknown command";
+  `tests/test_bot.py` pins both the order and the filter routing (with real `telegram.Message`
+  objects, since that filter expression over- and under-matches in ways that fail silently).
+  `handle_non_text_message` routes a **caption** through `process_text_message` — the same path a
+  plain text message takes, since a caption is the user's own sentence, and a photo of lunch captioned
+  "오늘 점심 탕볶밥" used to be thrown away whole. The caption is passed through verbatim with no
+  `[사진]`-style tag, and an attachment with *no* caption is answered but **not** recorded: a
+  placeholder like "사진 1장 받음" would reach `raw/` and the next compile would write it into the
+  wiki as that day's activity. That's also why `handle_message` is now a two-line wrapper around
+  `process_text_message(update, text)`.
 - **Telling the operator and telling the user are two different paths, and only one of them is
   switchable.** `logger.notify_error` is the *operator* path: it always logs, and reaches Telegram
   only when `NOTIFY_ERRORS_TO_TELEGRAM` is on — which it is not by default, and the key wasn't even
