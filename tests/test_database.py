@@ -1,5 +1,9 @@
+import sqlite3
+
+import pytest
 from freezegun import freeze_time
 
+import database
 from database import (
     save_chat_message,
     get_recent_chat_logs,
@@ -7,8 +11,12 @@ from database import (
     save_today_fact,
     get_today_facts,
     add_reminder,
+    cancel_reminder,
     get_due_reminders,
+    get_pending_reminders,
+    init_db,
     mark_reminder_sent,
+    normalize_reminder_time,
 )
 
 
@@ -68,3 +76,105 @@ def test_reminder_lifecycle():
 
     mark_reminder_sent(reminder_id)
     assert get_due_reminders("2026-08-19 10:00:00") == []
+
+
+# --- 알림 시각 검증 -----------------------------------------------------------
+# get_due_reminders가 시각을 문자열로 비교하기 때문에, 형식이 아닌 값이 저장되면
+# 어떤 ASCII 날짜보다도 큰 값이 되어 그 알림은 영원히 울리지 않았다 — 사용자에게는
+# "예약되었습니다"라고 답해놓고서.
+
+
+@pytest.mark.parametrize("raw, expected", [
+    ("2026-09-15T09:00:00", "2026-09-15 09:00:00"),
+    ("2026-09-15 09:00:00", "2026-09-15 09:00:00"),
+    ("2026-09-15 09:00", "2026-09-15 09:00:00"),   # 초 생략도 받아준다
+    ("  2026-09-15T09:00  ", "2026-09-15 09:00:00"),
+])
+def test_normalize_reminder_time_accepts_known_shapes(raw, expected):
+    assert normalize_reminder_time(raw) == expected
+
+
+@pytest.mark.parametrize("bad", ["내일 15시", "2026-09-15", "", None, "09:00", "2026-13-01 09:00"])
+def test_normalize_reminder_time_rejects_everything_else(bad):
+    with pytest.raises(ValueError):
+        normalize_reminder_time(bad)
+
+
+def test_add_reminder_refuses_unparseable_time():
+    with pytest.raises(ValueError):
+        add_reminder("내일 15시", "절대 울리지 않을 알림")
+
+    assert [r for r in get_pending_reminders() if r["content"] == "절대 울리지 않을 알림"] == []
+
+
+# --- 알림 조회/취소 -----------------------------------------------------------
+
+
+def test_pending_reminders_are_listed_in_firing_order():
+    later = add_reminder("2026-10-01 09:00:00", "나중 것")
+    sooner = add_reminder("2026-09-20 09:00:00", "먼저 울릴 것")
+
+    ids = [r["id"] for r in get_pending_reminders()]
+
+    assert ids.index(sooner) < ids.index(later)
+
+
+def test_sent_reminders_drop_out_of_the_pending_list():
+    reminder_id = add_reminder("2026-09-21 09:00:00", "보낼 것")
+    mark_reminder_sent(reminder_id)
+
+    assert reminder_id not in [r["id"] for r in get_pending_reminders()]
+
+
+def test_cancelled_reminder_never_becomes_due():
+    reminder_id = add_reminder("2026-09-22 09:00:00", "취소할 것")
+
+    cancelled = cancel_reminder(reminder_id)
+
+    assert cancelled["content"] == "취소할 것"          # 무엇을 취소했는지 되짚어줄 수 있어야 한다
+    assert reminder_id not in [r["id"] for r in get_pending_reminders()]
+    assert reminder_id not in [r["id"] for r in get_due_reminders("2026-09-23 09:00:00")]
+
+
+def test_cancelling_twice_or_cancelling_a_sent_reminder_returns_none():
+    reminder_id = add_reminder("2026-09-24 09:00:00", "한 번만 취소되는 것")
+    cancel_reminder(reminder_id)
+    assert cancel_reminder(reminder_id) is None
+
+    sent_id = add_reminder("2026-09-25 09:00:00", "이미 보낸 것")
+    mark_reminder_sent(sent_id)
+    assert cancel_reminder(sent_id) is None
+
+    assert cancel_reminder(999999) is None
+
+
+def test_cancelled_reminder_row_is_kept_not_deleted():
+    # 번호를 잘못 눌렀을 때 되돌릴 여지를 남긴다 — 이 봇은 기록을 남기는 게 목적이다.
+    reminder_id = add_reminder("2026-09-26 09:00:00", "지워지면 안 되는 것")
+    cancel_reminder(reminder_id)
+
+    conn = database.get_db_connection()
+    row = conn.execute("SELECT content, cancelled_at FROM reminders WHERE id = ?", (reminder_id,)).fetchone()
+    conn.close()
+
+    assert row["content"] == "지워지면 안 되는 것"
+    assert row["cancelled_at"] is not None
+
+
+def test_init_db_adds_cancelled_at_to_a_pre_existing_table(tmp_path, monkeypatch):
+    # cancelled_at은 나중에 생긴 컬럼이다. 운영 DB(8월부터 쓰던 것)에는 없으므로
+    # init_db가 기동할 때 붙여줘야 하고, 두 번 돌아도 터지면 안 된다.
+    db_path = tmp_path / "old.db"
+    conn = sqlite3.connect(db_path)
+    conn.execute("""CREATE TABLE reminders (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, created_at TEXT NOT NULL,
+        target_time TEXT NOT NULL, content TEXT NOT NULL, is_sent INTEGER DEFAULT 0)""")
+    conn.execute("INSERT INTO reminders (created_at, target_time, content) VALUES ('x', '2026-09-15 09:00:00', '기존 알림')")
+    conn.commit()
+    conn.close()
+
+    monkeypatch.setattr(database, "DB_PATH", str(db_path))
+    init_db()
+    init_db()  # 두 번째 호출에서 "duplicate column name" 나면 안 된다
+
+    assert get_pending_reminders()[0]["content"] == "기존 알림"  # 기존 행도 그대로 남는다

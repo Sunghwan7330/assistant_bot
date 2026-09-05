@@ -55,9 +55,10 @@ class _FakeUpdate:
 
 
 class _FakeContext:
-    def __init__(self):
+    def __init__(self, args=None):
         self.application = None
         self.error = None
+        self.args = args or []
 
 
 async def test_handle_message_saves_new_fact_and_replies(monkeypatch):
@@ -441,3 +442,104 @@ def test_each_message_kind_matches_exactly_one_handler():
     for name, (update, expected) in cases.items():
         matched = [key for key, f in matchers.items() if f.check_update(update)]
         assert matched == ([expected] if expected != "none" else []), f"{name}: {matched}"
+
+
+# --- 알림 조회/취소 -----------------------------------------------------------
+# 예약만 되고 조회·취소할 방법이 전혀 없었다. 실제로 8/24에 잡힌 9/15 알림이 DB에만
+# 남아 있었고 사용자는 그게 있는지조차 알 수 없었다.
+
+
+async def test_reminders_command_says_so_when_empty(monkeypatch):
+    monkeypatch.setattr(bot, "ALLOWED_TELEGRAM_USER_ID", "")
+    monkeypatch.setattr(bot, "get_pending_reminders", lambda: [])
+
+    update = _FakeUpdate("/reminders")
+    await bot.reminders_command(update, _FakeContext())
+
+    assert "예약된 알림이 없습니다" in update.message.reply_text.call_args.args[0]
+
+
+async def test_reminders_command_lists_id_time_and_content(monkeypatch):
+    monkeypatch.setattr(bot, "ALLOWED_TELEGRAM_USER_ID", "")
+    monkeypatch.setattr(bot, "get_pending_reminders", lambda: [
+        {"id": 5, "target_time": "2026-09-15 09:00:00", "content": "Claude 플랜 취소하기"},
+    ])
+
+    update = _FakeUpdate("/reminders")
+    await bot.reminders_command(update, _FakeContext())
+
+    reply = update.message.reply_text.call_args.args[0]
+    assert "5." in reply and "2026-09-15 09:00:00" in reply and "Claude 플랜 취소하기" in reply
+    assert "/cancel_reminder" in reply  # 목록만 보여주고 취소법을 안 알려주면 반쪽이다
+
+
+@pytest.mark.parametrize("args", [[], ["abc"], ["1", "2"]])
+async def test_cancel_reminder_command_explains_usage_for_bad_args(monkeypatch, args):
+    monkeypatch.setattr(bot, "ALLOWED_TELEGRAM_USER_ID", "")
+    cancelled = []
+    monkeypatch.setattr(bot, "cancel_reminder", lambda rid: cancelled.append(rid))
+
+    update = _FakeUpdate("/cancel_reminder")
+    await bot.cancel_reminder_command(update, _FakeContext(args=args))
+
+    assert "사용법" in update.message.reply_text.call_args.args[0]
+    assert cancelled == []
+
+
+async def test_cancel_reminder_command_reports_unknown_number(monkeypatch):
+    monkeypatch.setattr(bot, "ALLOWED_TELEGRAM_USER_ID", "")
+    monkeypatch.setattr(bot, "cancel_reminder", lambda rid: None)
+
+    update = _FakeUpdate("/cancel_reminder")
+    await bot.cancel_reminder_command(update, _FakeContext(args=["42"]))
+
+    assert "찾지 못했습니다" in update.message.reply_text.call_args.args[0]
+
+
+async def test_cancel_reminder_command_echoes_what_it_cancelled(monkeypatch):
+    # 번호를 잘못 눌렀을 때 바로 알아채야 한다.
+    monkeypatch.setattr(bot, "ALLOWED_TELEGRAM_USER_ID", "")
+    monkeypatch.setattr(bot, "cancel_reminder", lambda rid: {
+        "id": rid, "target_time": "2026-09-15 09:00:00", "content": "Claude 플랜 취소하기"})
+
+    update = _FakeUpdate("/cancel_reminder")
+    await bot.cancel_reminder_command(update, _FakeContext(args=["5"]))
+
+    reply = update.message.reply_text.call_args.args[0]
+    assert "취소했습니다" in reply and "Claude 플랜 취소하기" in reply
+
+
+async def test_unparseable_reminder_time_is_reported_instead_of_silently_stored(monkeypatch):
+    # 예전엔 LLM이 준 값을 그대로 저장했고, 형식이 아니면 영원히 울리지 않는 알림이
+    # 되면서 사용자에겐 "예약되었습니다"라고 답했다.
+    monkeypatch.setattr(bot, "ALLOWED_TELEGRAM_USER_ID", "")
+
+    async def fake_process(user_text, history, facts, date_str):
+        return {"response_text": "네!", "target_date": date_str, "extracted_facts": [],
+                "reminder_intent": {"target_time": "내일 15시", "content": "미팅"}}
+
+    monkeypatch.setattr(bot, "process_user_message", fake_process)
+
+    update = _FakeUpdate("내일 3시에 미팅 알림해줘")
+    with freeze_time("2026-08-19 09:00:00"):
+        await bot.handle_message(update, _FakeContext())
+
+    reply = update.message.reply_text.call_args.args[0]
+    assert "예약하지 못했습니다" in reply
+    assert get_due_reminders("2099-01-01 00:00:00") == []
+
+
+async def test_scheduled_reminder_reply_includes_its_cancel_command(monkeypatch):
+    monkeypatch.setattr(bot, "ALLOWED_TELEGRAM_USER_ID", "")
+
+    async def fake_process(user_text, history, facts, date_str):
+        return {"response_text": "네!", "target_date": date_str, "extracted_facts": [],
+                "reminder_intent": {"target_time": "2026-08-20T15:00:00", "content": "미팅"}}
+
+    monkeypatch.setattr(bot, "process_user_message", fake_process)
+
+    update = _FakeUpdate("내일 3시에 미팅 알림해줘")
+    with freeze_time("2026-08-19 09:00:00"):
+        await bot.handle_message(update, _FakeContext())
+
+    assert "/cancel_reminder" in update.message.reply_text.call_args.args[0]

@@ -171,6 +171,8 @@ cd telegram_assistant_bot
 | `/help` | 사용 가이드 및 도움말 표시 |
 | `/summary` | 오늘 현재까지 수집된 일과 수집 사실(`today_facts`) 확인 |
 | `/make_daily_note` | 즉시 오늘 일기를 합성하여 옵시디언 저장 및 텔레그램 전송 |
+| `/reminders` | 예약된 알림 목록 (번호 · 시각 · 내용) |
+| `/cancel_reminder <번호>` | 예약된 알림 취소 (행은 지우지 않고 `cancelled_at`만 기록) |
 
 등록되지 않은 명령어를 보내면 위 목록을 안내합니다.
 

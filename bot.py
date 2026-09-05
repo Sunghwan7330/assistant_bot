@@ -18,6 +18,8 @@ from database import (
     get_today_facts,
     save_today_fact,
     add_reminder,
+    cancel_reminder,
+    get_pending_reminders,
     get_today_chat_logs
 )
 from llm_engine import process_user_message, generate_daily_note_markdown
@@ -111,6 +113,8 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "명령어 목록:\n"
         "/summary - 오늘 현재까지 수집된 일과 요약 보기\n"
         "/make_daily_note - 지금 즉시 오늘 일기 옵시디언 생성 및 전송\n"
+        "/reminders - 예약된 알림 목록 보기\n"
+        "/cancel_reminder <번호> - 예약된 알림 취소\n"
         "/help - 도움말"
     )
     await update.message.reply_text(welcome_text, parse_mode="Markdown")
@@ -122,7 +126,8 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "1. **일상 대화**: 출근, 식사, 약속, 기분 등을 자유롭게 공유해 주세요.\n"
         "2. **과거 소급 일기**: \"어제 OO 만났어\" 라고 말하면 과거 날짜의 일기도 자동 업데이트됩니다.\n"
         "3. **과거 검색**: \"지난번에 간 식당 어디였지?\" 하고 물어보시면 LLM Wiki와 과거 일기를 검색해 드립니다.\n"
-        "4. **스마트 알림**: \"내일 3시에 미팅 알림해줘\" 라고 말해보세요.\n\n"
+        "4. **스마트 알림**: \"내일 3시에 미팅 알림해줘\" 라고 말해보세요. "
+        "예약된 알림은 /reminders 로 확인하고 /cancel_reminder 로 취소합니다.\n\n"
         "※ 아직 글만 읽을 수 있습니다. 사진·음성에 캡션을 달아주시면 그 캡션은 기록됩니다."
     )
     await update.message.reply_text(help_text, parse_mode="Markdown")
@@ -155,6 +160,58 @@ async def make_daily_note_command(update: Update, context: ContextTypes.DEFAULT_
     # 쓰면 내용 손실 없이 여러 메시지로 나눠 보내고, 네트워크 재시도 보호도 같이 받는다.
     reply_msg = f"✅ **일기 작성 완결 및 옵시디언 저장 완료!**\n저장 경로: `{file_path}`\n\n---\n{markdown_content}"
     await reply_safely(update.message, reply_msg)
+
+@guarded("Reminders command error")
+async def reminders_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """
+    예약된 알림 목록. 예약만 되고 조회할 방법이 없어서, 한 달 전에 잡아둔 알림이
+    있는지조차 확인할 수 없었다 (실제로 8/24에 잡힌 9/15 알림이 DB에만 남아 있었다).
+    """
+    pending = get_pending_reminders()
+    if not pending:
+        await reply_safely(update.message, "⏰ 예약된 알림이 없습니다.", parse_mode=None)
+        return
+
+    lines = [f"{r['id']}. {r['target_time']} — {r['content']}" for r in pending]
+    body = "\n".join(lines)
+    await reply_safely(
+        update.message,
+        f"⏰ 예약된 알림 {len(pending)}건\n\n{body}\n\n취소: /cancel_reminder <번호>",
+        parse_mode=None,
+    )
+
+
+@guarded("Cancel reminder command error")
+async def cancel_reminder_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """
+    /cancel_reminder <번호>. 번호는 /reminders가 보여주는 것과 같은 DB의 id다.
+    취소된 알림의 내용을 되짚어 보여준다 — 번호를 잘못 눌렀을 때 바로 알아채야 한다.
+    """
+    args = context.args if getattr(context, "args", None) else []
+    if len(args) != 1 or not args[0].lstrip("-").isdigit():
+        await reply_safely(
+            update.message,
+            "사용법: /cancel_reminder <번호>\n번호는 /reminders 로 확인하세요.",
+            parse_mode=None,
+        )
+        return
+
+    cancelled = cancel_reminder(int(args[0]))
+    if cancelled is None:
+        await reply_safely(
+            update.message,
+            f"{args[0]}번 알림을 찾지 못했습니다. 이미 발송됐거나 취소된 번호일 수 있습니다.\n"
+            "남아 있는 알림은 /reminders 로 확인하세요.",
+            parse_mode=None,
+        )
+        return
+
+    await reply_safely(
+        update.message,
+        f"🗑️ {cancelled['id']}번 알림을 취소했습니다.\n{cancelled['target_time']} — {cancelled['content']}",
+        parse_mode=None,
+    )
+
 
 @guarded("Handle message error")
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -218,8 +275,22 @@ async def process_text_message(update: Update, user_text: str):
         t_time = reminder_intent.get("target_time")
         c_text = reminder_intent.get("content")
         if t_time and c_text:
-            add_reminder(t_time, c_text)
-            bot_response += f"\n\n⏰ `{t_time}`에 '{c_text}' 알림이 예약되었습니다."
+            # 예전엔 LLM이 준 시각을 그대로 저장했다. get_due_reminders가 시각을
+            # 문자열로 비교하므로 "내일 15시" 같은 값은 어떤 날짜보다도 큰 값이 되어
+            # 영원히 울리지 않았다 — "예약되었습니다"라고 답해놓고서. 이제
+            # add_reminder가 거부하고, 그 사실을 사용자에게 그대로 전한다.
+            try:
+                reminder_id = add_reminder(t_time, c_text)
+                bot_response += (
+                    f"\n\n⏰ `{t_time}`에 '{c_text}' 알림이 예약되었습니다. "
+                    f"(취소: /cancel_reminder {reminder_id})"
+                )
+            except ValueError as e:
+                logger.warning(f"[reminder_intent invalid] 알림 예약 실패: {e}")
+                bot_response += (
+                    f"\n\n⚠️ '{c_text}' 알림은 시각({t_time})을 이해하지 못해 예약하지 못했습니다. "
+                    "\"2026-09-15 09:00\"처럼 날짜와 시각을 알려주세요."
+                )
 
     # 6. Save bot message & reply to Telegram
     save_chat_message("bot", bot_response)
@@ -298,6 +369,8 @@ async def unknown_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "❓ 모르는 명령어입니다.\n\n"
         "/summary — 오늘 수집된 일과 요약\n"
         "/make_daily_note — 지금 즉시 오늘 일기 생성\n"
+        "/reminders — 예약된 알림 목록\n"
+        "/cancel_reminder <번호> — 예약된 알림 취소\n"
         "/help — 도움말\n\n"
         "명령어가 아니어도 그냥 편하게 말씀하시면 기록해 드립니다.",
         parse_mode=None,
@@ -342,6 +415,8 @@ def build_bot_app() -> Application:
     app.add_handler(CommandHandler("help", help_command))
     app.add_handler(CommandHandler("summary", summary_command))
     app.add_handler(CommandHandler("make_daily_note", make_daily_note_command))
+    app.add_handler(CommandHandler("reminders", reminders_command))
+    app.add_handler(CommandHandler("cancel_reminder", cancel_reminder_command))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
     # 위 CommandHandler들 다음에 와야 한다 — 같은 group에서는 처음 매칭된 핸들러만
     # 실행되므로, 이게 앞에 있으면 /help까지 "모르는 명령어"가 되어버린다.
