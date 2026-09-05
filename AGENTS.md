@@ -59,7 +59,8 @@ Message flow (`bot.py:handle_message`):
    single asyncio event loop — a plain `time.sleep()` here used to stall message handling and other
    scheduler jobs for up to 20s. Their call sites (`bot.py` x2, `scheduler.py` x2) are already inside
    `async def` functions, so they just `await` them.
-6. `obsidian_writer.save_daily_note()` overwrites `Vault/Daily Notes/YYYY-MM-DD.md`.
+6. `obsidian_writer.save_daily_note_if_not_downgrade()` writes `Vault/Daily Notes/YYYY-MM-DD.md`
+   — overwriting, except when a fallback would replace an existing note (see below).
 
 Things a fresh read of the individual files won't make obvious:
 
@@ -134,6 +135,24 @@ Things a fresh read of the individual files won't make obvious:
   one that forgets will resurrect cancelled reminders. `cancel_reminder` returns the row it cancelled
   so `/cancel_reminder` can echo it back; a wrong number is how the user finds out they cancelled the
   wrong thing.
+- **A failed daily-note synthesis must never overwrite an existing note. This destroyed a real
+  note.** `generate_daily_note_markdown` returns a bare `# 날짜 / ## 수집된 정보 / - fact` list when
+  its 3 attempts are exhausted. For the midnight job's first write that beats nothing, but the same
+  function feeds two paths that write over notes that already exist: the retroactive update in
+  `process_text_message` (user mentions a past day → that day's note is regenerated) and
+  `/make_daily_note` (run twice in a day). On **2026-08-24 20:30** the user added a fact about 08-23,
+  the regeneration hit `429` three times, and the fallback overwrote the note the midnight job had
+  properly synthesized 20 hours earlier — 1,999 bytes of frontmatter, time-of-day sections and
+  `[[wikilinks]]` replaced by a 455-byte bullet list. It sat that way for 20 days and the wiki
+  ingested the degraded version. So `generate_daily_note_markdown` now returns
+  `obsidian_writer.DailyNote(markdown, is_fallback)` instead of a plain `str`, and **every** call site
+  saves through `save_daily_note_if_not_downgrade`, which refuses to write fallback content over an
+  existing file (and says so to the user — the facts stay in the DB, so a later regeneration picks
+  them up). `DailyNote` lives in `obsidian_writer` because `llm_engine → bot_tools → obsidian_writer`
+  already exists and the reverse import would be a cycle. The rule keys on `is_fallback` alone,
+  never on heuristics like "the new text is shorter" — a genuine synthesis is often shorter than the
+  previous day's, and a length rule would make saving unpredictable. `save_daily_note` still exists
+  as the unconditional primitive; don't call it directly from a path that can overwrite.
 - **Telling the operator and telling the user are two different paths, and only one of them is
   switchable.** `logger.notify_error` is the *operator* path: it always logs, and reaches Telegram
   only when `NOTIFY_ERRORS_TO_TELEGRAM` is on — which it is not by default, and the key wasn't even

@@ -332,7 +332,8 @@ async def test_generate_daily_note_markdown_retries_then_succeeds(monkeypatch):
 
     result = await generate_daily_note_markdown("2026-08-19", ["사실1"], [])
 
-    assert result == "# 합성된 일기"
+    assert result.markdown == "# 합성된 일기"
+    assert result.is_fallback is False  # 호출부는 이걸 보고 덮어쓸지 정한다
     assert fake_provider.calls == 3  # 실패 2회 + 성공 1회
 
 
@@ -343,7 +344,9 @@ async def test_generate_daily_note_markdown_falls_back_after_all_retries_fail(mo
 
     result = await generate_daily_note_markdown("2026-08-19", ["사실1", "사실2"], [])
 
-    assert result == "# 2026-08-19 일과 기록\n\n## 수집된 정보\n- 사실1\n- 사실2"
+    assert result.markdown == "# 2026-08-19 일과 기록\n\n## 수집된 정보\n- 사실1\n- 사실2"
+    # 이 플래그가 없던 시절, 소급 갱신이 이 본문으로 멀쩡한 과거 일기를 덮어썼다.
+    assert result.is_fallback is True
     assert fake_provider.calls == 3  # 총 3회 시도 후 폴백
 
 

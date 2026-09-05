@@ -5,6 +5,7 @@ from typing import Dict, Any, List
 
 from config import get_prompt
 from logger import logger
+from obsidian_writer import DailyNote
 from wiki_reader import get_wiki_profile, search_wiki, get_schedule_context
 from llm_providers import get_provider
 from bot_tools import TOOL_SPECS, execute_tool
@@ -209,20 +210,35 @@ async def evaluate_proactive_checkin(
     logger.error(f"[Proactive Checkin LLM Error]: 재시도 모두 실패: {last_error}")
     return {"should_send": False, "message_to_send": ""}
 
+def _daily_note_fallback(date_str: str, today_facts: List[str]) -> DailyNote:
+    """
+    LLM 합성이 불가능할 때의 맨몸 대체본. 일기가 아직 없으면 이거라도 있는 게 낫지만,
+    이미 제대로 된 일기가 있는 자리를 덮어쓰면 파괴다 — 그래서 is_fallback=True를
+    달아 보내고, 저장 여부는 save_daily_note_if_not_downgrade가 판단한다.
+    """
+    body = "\n".join([f"- {f}" for f in today_facts])
+    return DailyNote(f"# {date_str} 일과 기록\n\n## 수집된 정보\n{body}", is_fallback=True)
+
+
 async def generate_daily_note_markdown(
     date_str: str,
     today_facts: List[str],
     chat_history: List[Dict[str, Any]]
-) -> str:
+) -> DailyNote:
     """
     Synthesizes a structured Obsidian Daily Note in Markdown using prompts/daily_note.md.
+
+    본문만이 아니라 DailyNote(markdown, is_fallback)를 돌려준다 — 호출부가 "재시도를
+    다 쓰고 맨몸 fact 나열로 떨어졌다"를 구분할 수 있어야 하기 때문이다. 구분이
+    없던 시절, 소급 일기 갱신이 폴백으로 멀쩡한 과거 일기를 덮어써서 실제로 하나가
+    날아갔다 (obsidian_writer.save_daily_note_if_not_downgrade 참고).
     async인 이유: 재시도 대기(time.sleep)가 봇의 유일한 asyncio 이벤트 루프를 최대
     20초간 통째로 멈춰 세우던 문제 때문 — asyncio.sleep으로 바꾸고, 동기 SDK 호출인
     provider.generate_text() 자체도 asyncio.to_thread로 별도 스레드에 위임해 호출자
     (bot.py/scheduler.py, 둘 다 이미 async 함수)가 await하는 동안 루프가 막히지 않게 한다.
     """
     if not provider.available:
-        return f"# {date_str} 일과 기록\n\n## 수집된 정보\n" + "\n".join([f"- {f}" for f in today_facts])
+        return _daily_note_fallback(date_str, today_facts)
 
     template = get_prompt("daily_note")
 
@@ -251,7 +267,7 @@ async def generate_daily_note_markdown(
                 text = text[3:]
             if text.endswith("```"):
                 text = text[:-3]
-            return text.strip()
+            return DailyNote(text.strip(), is_fallback=False)
         except Exception as e:
             last_error = e
             if attempt < len(retry_delays):
@@ -259,4 +275,4 @@ async def generate_daily_note_markdown(
                 await asyncio.sleep(retry_delays[attempt])
 
     logger.error(f"[Daily Note LLM Error]: 재시도 모두 실패, 폴백 사용. 마지막 에러: {last_error}")
-    return f"# {date_str} 일과 기록\n\n## 수집된 정보\n" + "\n".join([f"- {f}" for f in today_facts])
+    return _daily_note_fallback(date_str, today_facts)

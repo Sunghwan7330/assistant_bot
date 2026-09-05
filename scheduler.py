@@ -13,7 +13,7 @@ from database import (
     mark_reminder_sent
 )
 from llm_engine import evaluate_proactive_checkin, generate_daily_note_markdown
-from obsidian_writer import save_daily_note, save_raw_chat_log
+from obsidian_writer import save_daily_note_if_not_downgrade, save_raw_chat_log
 from telegram_utils import send_long_message
 from wiki_health import check_wiki_health
 from logger import logger, notify_error
@@ -167,10 +167,20 @@ async def run_midnight_daily_note_job():
             logger.info(f"[Midnight Job]: No facts or logs for {date_str}. Skipping.")
             return
             
-        markdown_content = await generate_daily_note_markdown(date_str, today_facts, chat_logs)
-        file_path = save_daily_note(date_str, markdown_content)
+        note = await generate_daily_note_markdown(date_str, today_facts, chat_logs)
+        file_path = save_daily_note_if_not_downgrade(date_str, note)
+        if file_path is None:
+            # 합성이 폴백으로 떨어졌는데 이미 일기가 있는 경우 — 보통은 사용자가 어제
+            # /make_daily_note로 미리 만들어둔 상황이다. 덮어쓰지 않고 알리기만 한다.
+            logger.warning(f"[Midnight Job]: {date_str} 합성이 폴백으로 떨어져 기존 일기를 보존함.")
+            await _notify_user_safely(
+                f"⚠️ {date_str} 일기를 다시 합성하지 못해 기존 일기를 그대로 두었습니다.\n"
+                "수집된 일과는 남아 있으니 /make_daily_note 로 다시 만들 수 있습니다."
+            )
+            return
+
         logger.info(f"[Midnight Job]: Daily Note generated and saved to {file_path}")
-        
+
         if telegram_app and target_chat_id:
             # 자정 일기는 의도적으로 평문(parse_mode=None)으로 보낸다 — LLM이 생성한
             # 마크다운을 텔레그램 파서에 그대로 태우면 이스케이프 안 된 특수문자로
@@ -179,7 +189,7 @@ async def run_midnight_daily_note_job():
             # 나눠 보내고 네트워크 재시도 보호도 같이 받는다 (handle_message의
             # reply_safely와 동일한 헬퍼).
             header = f"📜 **[{date_str} 옵시디언 일기 완결본]**\n\n"
-            await _send_to_user(header + markdown_content, parse_mode=None)
+            await _send_to_user(header + note.markdown, parse_mode=None)
     except Exception as e:
         await notify_error(telegram_app, target_chat_id, f"Midnight Daily Note Job Error: {e}")
         # 이 봇의 본 산출물이다. 실패하면 사용자는 아침에 일기가 안 온 것만 보고

@@ -19,6 +19,7 @@ import config
 import scheduler
 import telegram_utils
 from database import get_today_facts, get_due_reminders, save_today_fact
+from obsidian_writer import DailyNote, read_daily_note, save_daily_note
 
 
 @pytest.fixture(autouse=True)
@@ -227,7 +228,7 @@ async def test_make_daily_note_command_sends_full_content_without_truncating(mon
     long_content = "가" * 5000  # 4000자 안전 기준을 넘기는 긴 일기 내용
 
     async def fake_generate(date_str, today_facts, chat_logs):
-        return long_content
+        return DailyNote(long_content, is_fallback=False)
 
     monkeypatch.setattr(bot, "generate_daily_note_markdown", fake_generate)
 
@@ -543,3 +544,51 @@ async def test_scheduled_reminder_reply_includes_its_cancel_command(monkeypatch)
         await bot.handle_message(update, _FakeContext())
 
     assert "/cancel_reminder" in update.message.reply_text.call_args.args[0]
+
+
+async def test_retroactive_update_keeps_the_old_note_when_synthesis_falls_back(monkeypatch):
+    """
+    2026-08-24 20:30에 실제로 일어난 일의 재현: 사용자가 어제 일을 추가로 말했고,
+    fact는 저장됐지만 일기 재합성이 429로 세 번 다 실패해 폴백이 나왔다. 예전 코드는
+    그 폴백으로 전날 자정에 정상 합성된 일기를 덮어썼다.
+    """
+    monkeypatch.setattr(bot, "ALLOWED_TELEGRAM_USER_ID", "")
+    good_note = "---\ndate: 2026-08-18\n---\n\n# 2026-08-18 일과 기록\n\n## 🌅 오전\n- **09:30 기상**"
+    save_daily_note("2026-08-18", good_note)
+
+    async def fake_process(user_text, history, facts, date_str):
+        return {"response_text": "기록했습니다", "target_date": "2026-08-18",
+                "extracted_facts": ["저녁 식사 후 스탭퍼를 50분 탔음"], "reminder_intent": None}
+
+    async def fake_generate(date_str, today_facts, chat_logs):
+        return DailyNote(f"# {date_str} 일과 기록\n\n## 수집된 정보\n- 폴백", is_fallback=True)
+
+    monkeypatch.setattr(bot, "process_user_message", fake_process)
+    monkeypatch.setattr(bot, "generate_daily_note_markdown", fake_generate)
+
+    update = _FakeUpdate("어제 저녁에 스탭퍼 50분 탔어")
+    with freeze_time("2026-08-19 20:30:00"):
+        await bot.handle_message(update, _FakeContext())
+
+    assert read_daily_note("2026-08-18") == good_note          # 일기는 그대로
+    assert "저녁 식사 후 스탭퍼를 50분 탔음" in get_today_facts("2026-08-18")  # fact는 저장됨
+    assert "그대로 두었습니다" in update.message.reply_text.call_args.args[0]
+
+
+async def test_make_daily_note_keeps_the_old_note_when_synthesis_falls_back(monkeypatch):
+    # 같은 구조: 이미 만든 오늘 일기가 있는데 다시 돌렸다가 503이 나는 경우.
+    monkeypatch.setattr(bot, "ALLOWED_TELEGRAM_USER_ID", "")
+    good_note = "# 2026-08-19 일과 기록\n\n## 🌅 오전\n- **07:40 기상**"
+    save_daily_note("2026-08-19", good_note)
+
+    async def fake_generate(date_str, today_facts, chat_logs):
+        return DailyNote("# 폴백", is_fallback=True)
+
+    monkeypatch.setattr(bot, "generate_daily_note_markdown", fake_generate)
+
+    update = _FakeUpdate("/make_daily_note")
+    with freeze_time("2026-08-19 23:59:00"):
+        await bot.make_daily_note_command(update, _FakeContext())
+
+    assert read_daily_note("2026-08-19") == good_note
+    assert "기존 일기를 그대로 두었습니다" in update.message.reply_text.call_args.args[0]

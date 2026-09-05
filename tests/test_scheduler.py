@@ -12,6 +12,7 @@ from telegram.error import NetworkError
 import scheduler
 import telegram_utils
 from database import save_today_fact
+from obsidian_writer import DailyNote, read_daily_note, save_daily_note
 
 
 def test_default_target_chat_id_parses_valid_numeric_id(monkeypatch):
@@ -54,10 +55,11 @@ async def test_midnight_job_sends_full_note_without_truncating_or_markdown(monke
     long_note = "가" * 5000
 
     async def fake_generate(date_str, today_facts, chat_logs):
-        return long_note
+        return DailyNote(long_note, is_fallback=False)
 
     monkeypatch.setattr(scheduler, "generate_daily_note_markdown", fake_generate)
-    monkeypatch.setattr(scheduler, "save_daily_note", lambda date_str, content: f"/fake/{date_str}.md")
+    monkeypatch.setattr(scheduler, "save_daily_note_if_not_downgrade",
+                        lambda date_str, note: f"/fake/{date_str}.md")
 
     fake_bot = AsyncMock()
     monkeypatch.setattr(scheduler, "telegram_app", SimpleNamespace(bot=fake_bot))
@@ -293,3 +295,26 @@ async def test_midnight_job_failure_notice_failing_does_not_escape(monkeypatch):
 
     with freeze_time("2026-08-19 00:00:05"):
         await scheduler.run_midnight_daily_note_job()  # 예외가 나면 테스트 실패
+
+
+async def test_midnight_job_keeps_an_existing_note_when_synthesis_falls_back(monkeypatch):
+    # 사용자가 어제 /make_daily_note로 미리 만들어둔 일기가 있는 상태에서 자정 job의
+    # 합성이 실패하면, 폴백으로 그걸 덮어쓰는 대신 보존하고 알린다.
+    save_today_fact("2026-08-18", "테스트 사실")
+    good_note = "# 2026-08-18 일과 기록\n\n## 🌅 오전\n- **07:40 기상**"
+    save_daily_note("2026-08-18", good_note)
+
+    async def fake_generate(date_str, today_facts, chat_logs):
+        return DailyNote("# 폴백", is_fallback=True)
+
+    monkeypatch.setattr(scheduler, "generate_daily_note_markdown", fake_generate)
+
+    fake_bot = AsyncMock()
+    monkeypatch.setattr(scheduler, "telegram_app", SimpleNamespace(bot=fake_bot))
+    monkeypatch.setattr(scheduler, "target_chat_id", 999)
+
+    with freeze_time("2026-08-19 00:00:05"):
+        await scheduler.run_midnight_daily_note_job()
+
+    assert read_daily_note("2026-08-18") == good_note
+    assert "그대로 두었습니다" in fake_bot.send_message.call_args.kwargs["text"]

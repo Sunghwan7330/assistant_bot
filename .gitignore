@@ -1,6 +1,7 @@
 venv
 .env
 assistant.db
+assistant.db.bak-*
 __pycache__/
 *.pyc
 logs/
