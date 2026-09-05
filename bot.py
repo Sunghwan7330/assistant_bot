@@ -23,7 +23,11 @@ from database import (
     get_today_chat_logs
 )
 from llm_engine import process_user_message, generate_daily_note_markdown
-from obsidian_writer import save_daily_note, save_raw_chat_log, is_valid_date_str
+from obsidian_writer import (
+    is_valid_date_str,
+    save_daily_note_if_not_downgrade,
+    save_raw_chat_log,
+)
 from scheduler import init_scheduler, set_target_chat_id, get_target_chat_id
 from telegram_utils import send_long_message
 from logger import logger, notify_error
@@ -153,12 +157,23 @@ async def make_daily_note_command(update: Update, context: ContextTypes.DEFAULT_
 
     await update.message.reply_text("✍️ 오늘 일기를 옵시디언 문서로 합성 중입니다...")
 
-    markdown_content = await generate_daily_note_markdown(date_str, today_facts, chat_logs)
-    file_path = save_daily_note(date_str, markdown_content)
+    note = await generate_daily_note_markdown(date_str, today_facts, chat_logs)
+    file_path = save_daily_note_if_not_downgrade(date_str, note)
+
+    if file_path is None:
+        # 합성이 폴백으로 떨어졌는데 이미 일기가 있다. 두 번째 /make_daily_note에서
+        # 503이 나면 첫 번째의 멀쩡한 결과를 지우게 되므로 저장하지 않는다.
+        await reply_safely(
+            update.message,
+            f"⚠️ {date_str} 일기 합성에 실패해 기존 일기를 그대로 두었습니다.\n"
+            "수집된 일과는 남아 있으니 잠시 후 다시 시도해 주세요.",
+            parse_mode=None,
+        )
+        return
 
     # 예전엔 4000자 넘으면 뒷부분을 그냥 [:3900]+"..."로 잘라 버렸다 — reply_safely를
     # 쓰면 내용 손실 없이 여러 메시지로 나눠 보내고, 네트워크 재시도 보호도 같이 받는다.
-    reply_msg = f"✅ **일기 작성 완결 및 옵시디언 저장 완료!**\n저장 경로: `{file_path}`\n\n---\n{markdown_content}"
+    reply_msg = f"✅ **일기 작성 완결 및 옵시디언 저장 완료!**\n저장 경로: `{file_path}`\n\n---\n{note.markdown}"
     await reply_safely(update.message, reply_msg)
 
 @guarded("Reminders command error")
@@ -266,9 +281,17 @@ async def process_text_message(update: Update, user_text: str):
     if past_note_updated:
         updated_facts = get_today_facts(target_date)
         past_chat_logs = get_today_chat_logs(target_date)
-        past_md = await generate_daily_note_markdown(target_date, updated_facts, past_chat_logs)
-        save_daily_note(target_date, past_md)
-        bot_response += f"\n\n📅 **[{target_date} 과거 일기 업데이트]** 수집된 내용이 해당 날짜 일기에 소급 반영되었습니다."
+        past_note = await generate_daily_note_markdown(target_date, updated_facts, past_chat_logs)
+        # 폴백 본문으로 기존 과거 일기를 덮어쓰지 않는다. 2026-08-24 20:30에 정확히 이
+        # 경로가 429 3연속 실패 후 폴백으로 2026-08-23.md(정상 합성본 1,999자)를 455자
+        # fact 나열로 덮어썼고, 20일 넘게 그 상태로 남아 위키까지 그걸 ingest했다.
+        if save_daily_note_if_not_downgrade(target_date, past_note) is None:
+            bot_response += (
+                f"\n\n📅 **[{target_date}]** 말씀하신 내용은 기록했지만, 일기 본문 재생성에 "
+                "실패해 기존 일기는 그대로 두었습니다. 나중에 다시 만들면 반영됩니다."
+            )
+        else:
+            bot_response += f"\n\n📅 **[{target_date} 과거 일기 업데이트]** 수집된 내용이 해당 날짜 일기에 소급 반영되었습니다."
 
     # 5. Handle Reminder intent if present
     if reminder_intent and isinstance(reminder_intent, dict):

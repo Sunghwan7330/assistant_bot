@@ -2,11 +2,26 @@ import glob
 import os
 import re
 from datetime import datetime
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, NamedTuple, Optional
 from config import OBSIDIAN_VAULT_PATH
 from logger import logger
 
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+class DailyNote(NamedTuple):
+    """
+    llm_engine.generate_daily_note_markdown의 결과. 본문만 돌려주던 것을 바꿔서
+    "이게 LLM이 합성한 진짜 일기인지, 재시도를 다 쓰고 떨어진 맨몸 fact 나열인지"를
+    호출부가 알 수 있게 한다 — 그걸 몰라서 실제로 일기 하나가 날아갔다
+    (save_daily_note_if_not_downgrade 참고).
+
+    여기(obsidian_writer)에 두는 이유는 순환 import를 피하기 위함이다:
+    llm_engine -> bot_tools -> obsidian_writer 방향은 이미 있으므로 llm_engine이
+    이걸 가져다 쓰는 건 되지만, 반대 방향은 안 된다.
+    """
+    markdown: str
+    is_fallback: bool
 
 
 def is_valid_date_str(date_str: str) -> bool:
@@ -53,6 +68,40 @@ def save_daily_note(date_str: str, markdown_content: str) -> str:
         f.write(markdown_content)
 
     return file_path
+
+
+def daily_note_path(date_str: str) -> str:
+    """Daily Notes/{date_str}.md의 절대경로. 파일이 없어도 경로는 돌려준다."""
+    if not is_valid_date_str(date_str):
+        raise ValueError(f"날짜 형식이 올바르지 않습니다 (YYYY-MM-DD 필요): {date_str}")
+    return os.path.join(OBSIDIAN_VAULT_PATH, "Daily Notes", f"{date_str}.md")
+
+
+def save_daily_note_if_not_downgrade(date_str: str, note: DailyNote) -> Optional[str]:
+    """
+    일기를 저장하되, **폴백 본문으로 이미 있는 일기를 덮어쓰지는 않는다.**
+    저장했으면 경로, 건너뛰었으면 None.
+
+    generate_daily_note_markdown은 재시도를 다 쓰면 "# 날짜 일과 기록 / ## 수집된
+    정보 / - fact 나열"이라는 맨몸 폴백을 돌려준다. 일기가 아직 없는 자정 job에서는
+    그거라도 있는 게 낫지만, 이미 제대로 합성된 일기가 있는 자리에 쓰면 그냥 파괴다.
+
+    실제 피해 사례: 2026-08-24 00:00에 정상 합성된 `2026-08-23.md`(1,999자 수준,
+    frontmatter/시간대 섹션/[[위키링크]] 포함)를, 같은 날 20:30 사용자가 8/23 일을
+    추가로 말해서 돌아간 소급 갱신이 429 3연속 실패 후 폴백 455자로 덮어썼다.
+    20일 넘게 그 상태로 남았고 위키도 그 축약본을 ingest했다.
+
+    "폴백인가"만 보고 "기존 것보다 짧은가" 같은 휴리스틱은 쓰지 않는다 — 정상
+    합성 결과가 전날보다 짧은 건 얼마든지 정상이고, 그런 규칙은 언제 저장을
+    건너뛸지 예측할 수 없게 만든다.
+    """
+    if note.is_fallback and os.path.exists(daily_note_path(date_str)):
+        logger.warning(
+            f"[Daily Note] {date_str} 합성이 폴백으로 떨어져 저장을 건너뜀 — "
+            f"기존 일기를 보존한다. fact는 DB에 남아 있으므로 다음 재생성 때 반영된다."
+        )
+        return None
+    return save_daily_note(date_str, note.markdown)
 
 
 def read_daily_note(date_str: str) -> Optional[str]:

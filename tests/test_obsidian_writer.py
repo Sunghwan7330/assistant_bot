@@ -4,7 +4,14 @@ import shutil
 import pytest
 
 from config import OBSIDIAN_VAULT_PATH
-from obsidian_writer import read_daily_note, search_daily_notes
+from obsidian_writer import (
+    DailyNote,
+    daily_note_path,
+    read_daily_note,
+    save_daily_note,
+    save_daily_note_if_not_downgrade,
+    search_daily_notes,
+)
 
 _DAILY_NOTES_DIR = os.path.join(OBSIDIAN_VAULT_PATH, "Daily Notes")
 
@@ -84,3 +91,43 @@ def test_search_daily_notes_ignores_non_date_filenames():
         f.write("- 탕볶밥")
 
     assert search_daily_notes("탕볶밥") == []
+
+
+# --- 폴백이 멀쩡한 일기를 덮어쓰지 못하게 --------------------------------------
+# 2026-08-24 00:00에 정상 합성된 2026-08-23.md(1,999자)를, 같은 날 20:30 사용자가
+# 8/23 일을 추가로 말해서 돌아간 소급 갱신이 429 3연속 실패 후 폴백 455자로 덮어썼다.
+# 20일 넘게 그 상태로 남았고 위키도 그 축약본을 ingest했다.
+
+_GOOD_NOTE = "---\ndate: 2026-08-23\n---\n\n# 2026-08-23 일과 기록\n\n## 🌅 오전\n- **09:30 기상**"
+_FALLBACK = DailyNote("# 2026-08-23 일과 기록\n\n## 수집된 정보\n- 09:30 기상", is_fallback=True)
+
+
+def test_fallback_never_overwrites_an_existing_note():
+    save_daily_note("2026-08-23", _GOOD_NOTE)
+
+    assert save_daily_note_if_not_downgrade("2026-08-23", _FALLBACK) is None
+    assert read_daily_note("2026-08-23") == _GOOD_NOTE
+
+
+def test_fallback_is_still_written_when_no_note_exists_yet():
+    # 자정 job이 처음 만드는 경우엔 맨몸 fact 나열이라도 있는 게 낫다.
+    assert read_daily_note("2026-08-23") is None
+
+    path = save_daily_note_if_not_downgrade("2026-08-23", _FALLBACK)
+
+    assert path is not None
+    assert read_daily_note("2026-08-23") == _FALLBACK.markdown
+
+
+def test_real_synthesis_always_overwrites():
+    # 폴백이 아닌 정상 합성본은 기존 일기를 갱신해야 한다 — 소급 반영의 본래 목적이다.
+    save_daily_note("2026-08-23", _GOOD_NOTE)
+    updated = DailyNote(_GOOD_NOTE + "\n- **스탭퍼 50분**", is_fallback=False)
+
+    assert save_daily_note_if_not_downgrade("2026-08-23", updated) is not None
+    assert "스탭퍼 50분" in read_daily_note("2026-08-23")
+
+
+def test_daily_note_path_rejects_malformed_date():
+    with pytest.raises(ValueError):
+        daily_note_path("../../etc/passwd")
