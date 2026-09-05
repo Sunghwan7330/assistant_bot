@@ -116,6 +116,24 @@ Things a fresh read of the individual files won't make obvious:
   placeholder like "사진 1장 받음" would reach `raw/` and the next compile would write it into the
   wiki as that day's activity. That's also why `handle_message` is now a two-line wrapper around
   `process_text_message(update, text)`.
+- **`get_due_reminders` compares times as *strings*, which is why `add_reminder` validates.**
+  `WHERE target_time <= ?` on TEXT means a value that isn't `YYYY-MM-DD HH:MM:SS` doesn't fail — it
+  just sorts wrong. `"내일 15시"` is greater than every ASCII date string, so such a reminder would
+  **never** fire, while the user had already been told "예약되었습니다". `database.normalize_reminder_time`
+  now parses and reformats (accepting the `T` separator and an omitted `:SS`) and raises `ValueError`
+  otherwise; `process_text_message` catches that and says the reminder was *not* scheduled.
+  `prompts/process_message.md` tells the model to emit `null` and ask when it can't pin the time down.
+  A time in the *past* is deliberately still accepted — it fires on the next 1-minute poll, which is
+  visible and correctable, unlike vanishing.
+- **Cancelling a reminder sets `cancelled_at`; it does not delete the row, and it is not `is_sent`.**
+  "sent" and "cancelled" are different facts and collapsing them into one column loses the
+  distinction forever, so `cancelled_at TEXT` is a separate column — added to the `reminders` table by
+  an idempotent `PRAGMA table_info` check in `init_db`, since the production DB predates it (verified
+  against a copy of the live DB: column added, rows intact, second run clean). Every reminder query
+  (`get_due_reminders`, `get_pending_reminders`) must therefore filter `cancelled_at IS NULL` — a new
+  one that forgets will resurrect cancelled reminders. `cancel_reminder` returns the row it cancelled
+  so `/cancel_reminder` can echo it back; a wrong number is how the user finds out they cancelled the
+  wrong thing.
 - **Telling the operator and telling the user are two different paths, and only one of them is
   switchable.** `logger.notify_error` is the *operator* path: it always logs, and reaches Telegram
   only when `NOTIFY_ERRORS_TO_TELEGRAM` is on — which it is not by default, and the key wasn't even
