@@ -12,8 +12,8 @@ import glob
 import os
 from typing import Any, Dict, List, Optional
 
-from config import WIKI_DIR
-from logger import logger
+from app.config import WIKI_DIR
+from app.logger import logger
 
 DEFAULT_WIKI_PROFILE = "(위키 프로필이 아직 없습니다. wiki/나.md가 생성되면 자동으로 반영됩니다.)"
 DEFAULT_SCHEDULE_CONTEXT = "(등록된 일정/기념일이 없습니다.)"

@@ -5,8 +5,8 @@ from datetime import datetime
 
 import pytest
 
-from config import COMPILE_LOG_DIR, WIKI_DIR
-from wiki_health import check_wiki_health
+from app.config import COMPILE_LOG_DIR, WIKI_DIR
+from app.wiki_health import check_wiki_health
 
 _NOW = datetime(2026, 9, 12, 9, 5)  # 커서 기댓값은 어제(2026-09-11)
 

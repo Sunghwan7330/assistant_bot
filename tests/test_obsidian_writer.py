@@ -3,8 +3,8 @@ import shutil
 
 import pytest
 
-from config import OBSIDIAN_VAULT_PATH
-from obsidian_writer import (
+from app.config import OBSIDIAN_VAULT_PATH
+from app.obsidian_writer import (
     DailyNote,
     daily_note_path,
     read_daily_note,

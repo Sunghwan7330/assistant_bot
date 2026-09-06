@@ -10,8 +10,8 @@ from telegram.ext import (
     filters
 )
 
-from config import TELEGRAM_BOT_TOKEN, ALLOWED_TELEGRAM_USER_ID
-from database import (
+from app.config import TELEGRAM_BOT_TOKEN, ALLOWED_TELEGRAM_USER_ID
+from app.database import (
     init_db,
     save_chat_message,
     get_recent_chat_logs,
@@ -22,15 +22,15 @@ from database import (
     get_pending_reminders,
     get_today_chat_logs
 )
-from llm_engine import process_user_message, generate_daily_note_markdown
-from obsidian_writer import (
+from app.llm_engine import process_user_message, generate_daily_note_markdown
+from app.obsidian_writer import (
     is_valid_date_str,
     save_daily_note_if_not_downgrade,
     save_raw_chat_log,
 )
-from scheduler import init_scheduler, set_target_chat_id, get_target_chat_id
-from telegram_utils import send_long_message
-from logger import logger, notify_error
+from app.scheduler import init_scheduler, set_target_chat_id, get_target_chat_id
+from app.telegram_utils import send_long_message
+from app.logger import logger, notify_error
 
 async def is_user_allowed(update: Update) -> bool:
     if not ALLOWED_TELEGRAM_USER_ID:

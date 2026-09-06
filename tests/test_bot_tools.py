@@ -3,8 +3,8 @@ import shutil
 
 import pytest
 
-from config import OBSIDIAN_VAULT_PATH, WIKI_DIR
-from bot_tools import TOOL_SPECS, execute_tool
+from app.config import OBSIDIAN_VAULT_PATH, WIKI_DIR
+from app.bot_tools import TOOL_SPECS, execute_tool
 
 _DAILY_NOTES_DIR = os.path.join(OBSIDIAN_VAULT_PATH, "Daily Notes")
 

@@ -14,12 +14,12 @@ import pytest
 from freezegun import freeze_time
 from telegram.error import Conflict, NetworkError
 
-import bot
-import config
-import scheduler
-import telegram_utils
-from database import get_today_facts, get_due_reminders, save_today_fact
-from obsidian_writer import DailyNote, read_daily_note, save_daily_note
+from app import bot
+from app import config
+from app import scheduler
+from app import telegram_utils
+from app.database import get_today_facts, get_due_reminders, save_today_fact
+from app.obsidian_writer import DailyNote, read_daily_note, save_daily_note
 
 
 @pytest.fixture(autouse=True)

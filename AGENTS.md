@@ -20,7 +20,7 @@ venv/bin/python -m pytest tests/test_database.py::test_reminder_lifecycle   # on
 
 # Logs
 tail -f logs/bot.out     # stdout/stderr of the process bot.sh manages
-tail -f logs/app.log     # the app's own daily-rotating logger (logger.py)
+tail -f logs/app.log     # the app's own daily-rotating logger (app/logger.py)
 ```
 
 ## Architecture
@@ -30,7 +30,17 @@ assistant: it chats naturally, silently extracts "facts" from the conversation, 
 per day, and at midnight synthesizes the day into a full Obsidian daily note that gets written to
 disk *and* sent back to the user on Telegram.
 
-Message flow (`bot.py:handle_message`):
+All Python modules live in the `app/` package (imports between them are absolute — `from app.config
+import ...`); `main.py` at the repo root is the only entrypoint and just boots `app.bot.build_bot_app()`,
+which is what `bot.sh` runs and what its PID-identity check greps for. Prompts moved with the code to
+`app/prompts/`, so `config.PROMPTS_DIR` is package-relative, while `.env` stays at the repo root and
+`config.PROJECT_ROOT` (`Path(__file__).resolve().parent.parent`) is what points at it — anything else
+that needs a repo-root-relative path should use that constant rather than walking up from `__file__`
+again. `DB_PATH`/`LOG_DIR` defaults are still *cwd*-relative, not root-relative, so the bot must be
+started from the repo root (`bot.sh` is invoked there); that predates the package move and didn't
+change with it.
+
+Message flow (`app/bot.py:handle_message`):
 1. Every incoming message is saved verbatim to two places: the `chat_logs` SQLite table and
    `OBSIDIAN_VAULT_PATH/raw/YYYY-MM-DD.md` (append-only, never rewritten).
 2. `llm_engine.process_user_message()` sends persona + wiki profile + recent history + today's
@@ -40,13 +50,13 @@ Message flow (`bot.py:handle_message`):
    today**. If the user says "어제 XX 했어" the LLM resolves `target_date` to that past date, and
    the handler regenerates + overwrites that past day's Obsidian note on the spot (retroactive
    diary edits).
-4. `scheduler.py` (APScheduler, runs in-process on the same asyncio loop) drives everything
+4. `app/scheduler.py` (APScheduler, runs in-process on the same asyncio loop) drives everything
    time-based: 4x/day proactive check-in evaluation (`evaluate_proactive_checkin` decides *whether*
    to speak, not just what), a 00:00 job that synthesizes + saves + sends the finished daily note,
    a daily 09:05 wiki-health check (`wiki_health.check_wiki_health`, see below), and a 1-minute
    reminder-queue poll.
 5. All three LLM call sites — `process_user_message()`, `evaluate_proactive_checkin()`, and
-   `generate_daily_note_markdown()` (does the real daily-note synthesis per `prompts/daily_note.md`:
+   `generate_daily_note_markdown()` (does the real daily-note synthesis per `app/prompts/daily_note.md`:
    YAML frontmatter, time-of-day sections, `[[wikilinks]]`) — are `async def` and retry on a
    transient provider failure (Gemini `503` etc.) before falling back: `process_user_message` 1
    retry after 3s (it's on the path a user is actively waiting on a reply for, so the backoff stays
@@ -57,7 +67,7 @@ Message flow (`bot.py:handle_message`):
    the retry wait is `await asyncio.sleep(...)` and the (synchronous) provider call itself runs via
    `asyncio.to_thread(...)`, so neither the normal call nor a multi-attempt retry blocks the bot's
    single asyncio event loop — a plain `time.sleep()` here used to stall message handling and other
-   scheduler jobs for up to 20s. Their call sites (`bot.py` x2, `scheduler.py` x2) are already inside
+   scheduler jobs for up to 20s. Their call sites (`app/bot.py` x2, `app/scheduler.py` x2) are already inside
    `async def` functions, so they just `await` them.
 6. `obsidian_writer.save_daily_note_if_not_downgrade()` writes `Vault/Daily Notes/YYYY-MM-DD.md`
    — overwriting, except when a fallback would replace an existing note (see below).
@@ -65,14 +75,14 @@ Message flow (`bot.py:handle_message`):
 Things a fresh read of the individual files won't make obvious:
 
 - **`telegram_utils.send_long_message(send_fn, text, parse_mode)` is the one place that knows how
-  to deliver a long Telegram message safely**, shared by `bot.py`'s `reply_safely` (wraps
-  `Message.reply_text`) and `scheduler.py`'s `_send_to_user` (wraps `Bot.send_message`, and is in
+  to deliver a long Telegram message safely**, shared by `app/bot.py`'s `reply_safely` (wraps
+  `Message.reply_text`) and `app/scheduler.py`'s `_send_to_user` (wraps `Bot.send_message`, and is in
   turn the single outbound path for all four scheduler jobs) — those two call shapes differ, so the
   shared function takes a `send_fn(chunk, parse_mode)` callback instead of a `telegram` object
   directly. It splits text over 4000 chars into multiple messages
   (never truncates), retries once as plain text on `BadRequest` (Markdown parse failure), and retries
-  up to twice more on `NetworkError`/`TimedOut` with a short delay. Before this existed, `bot.py`'s
-  `make_daily_note_command` and `scheduler.py`'s midnight job each had their own hand-rolled
+  up to twice more on `NetworkError`/`TimedOut` with a short delay. Before this existed, `app/bot.py`'s
+  `make_daily_note_command` and `app/scheduler.py`'s midnight job each had their own hand-rolled
   `text[:3900] + "..."` truncation with none of these protections — a long daily note's tail could
   silently vanish, and a network blip during either send had no retry. The midnight job intentionally
   still passes `parse_mode=None` (plain text) — LLM-generated markdown sent unescaped through
@@ -94,7 +104,7 @@ Things a fresh read of the individual files won't make obvious:
   the next minute's poll — no separate retry bookkeeping. Reminder text is plain (`⏰ [알림] ...`, no
   `**`) because `_send_to_user` sends it with `parse_mode=None`; the old `**[알림]**` literally
   rendered the asterisks.
-- **`bot.py`'s `guarded(label)` decorator wraps every command/message handler** so the
+- **`app/bot.py`'s `guarded(label)` decorator wraps every command/message handler** so the
   "check `is_user_allowed` → run the handler → on any exception report it" shell exists in
   exactly one place instead of being copy-pasted into all five handlers. `label` is the exact prefix
   `notify_error` used to hardcode per handler (e.g. `"Handle message error"`) — kept as-is so log
@@ -123,7 +133,7 @@ Things a fresh read of the individual files won't make obvious:
   **never** fire, while the user had already been told "예약되었습니다". `database.normalize_reminder_time`
   now parses and reformats (accepting the `T` separator and an omitted `:SS`) and raises `ValueError`
   otherwise; `process_text_message` catches that and says the reminder was *not* scheduled.
-  `prompts/process_message.md` tells the model to emit `null` and ask when it can't pin the time down.
+  `app/prompts/process_message.md` tells the model to emit `null` and ask when it can't pin the time down.
   A time in the *past* is deliberately still accepted — it fires on the next 1-minute poll, which is
   visible and correctable, unlike vanishing.
 - **Cancelling a reminder sets `cancelled_at`; it does not delete the row, and it is not `is_sent`.**
@@ -173,19 +183,19 @@ Things a fresh read of the individual files won't make obvious:
   like the `NetworkError`/`TimedOut` case: `logger.warning` and return. Don't add a singleton lock on
   the strength of these log lines alone — check for an actual second process first.
 
-- **The LLM provider is swappable, and `llm_engine.py` doesn't know which one is active.**
+- **The LLM provider is swappable, and `app/llm_engine.py` doesn't know which one is active.**
   `llm_providers.get_provider()` picks `GeminiProvider` or `ClaudeProvider` based on `LLM_PROVIDER`
   (`"gemini"` default, `"claude"` the alternative) and is called once at `llm_engine` import time
   into the module-level `provider`. Both classes expose the same interface — `.available` (bool),
   `.generate_text(prompt, json_mode=False) -> str`, and `.generate_with_tools(prompt, tools,
-  tool_executor, max_rounds=3) -> str` — so every LLM call site in `llm_engine.py` is
+  tool_executor, max_rounds=3) -> str` — so every LLM call site in `app/llm_engine.py` is
   provider-agnostic. Claude has no equivalent to Gemini's `response_mime_type="application/json"`
   enforced-JSON mode; neither method uses forced JSON on either provider (`generate_with_tools`
   can't combine tools with Gemini's forced-JSON mime type at all) — both rely on the prompt's own
   "respond with JSON" instruction plus `clean_json_text()`'s code-fence stripping. Adding a third
   provider means adding one more class with that interface and one more branch in `get_provider()`
   — nothing else changes.
-- **`process_user_message` uses real multi-turn tool use, not just injected context.** `bot_tools.py`
+- **`process_user_message` uses real multi-turn tool use, not just injected context.** `app/bot_tools.py`
   declares three tools (`read_daily_note(date)`, `read_wiki_page(path)`, `search_memory(keyword)`) in
   one provider-neutral JSON Schema-ish spec (`TOOL_SPECS`) that both providers translate to their own
   tool-call format, and one dispatcher (`execute_tool`) that both call back into. When the model
@@ -194,8 +204,8 @@ Things a fresh read of the individual files won't make obvious:
   (bounded by `max_rounds`, default 3) calling `execute_tool` and feeding the result back until the
   model returns final text. `execute_tool` never raises — a failure becomes a text result the model
   can react to (e.g. "그 날짜엔 기록이 없습니다"), because a raised exception would break the loop with
-  no way to recover. The file access itself lives in `obsidian_writer.py`/`wiki_reader.py` next to the
-  other file-access functions, not in `bot_tools.py` — that file only holds the schema and the
+  no way to recover. The file access itself lives in `app/obsidian_writer.py`/`app/wiki_reader.py` next to the
+  other file-access functions, not in `app/bot_tools.py` — that file only holds the schema and the
   dispatch (plus `_search_memory`, the one piece of logic that genuinely spans both modules; see the
   next bullet). The two path-taking tools reject path-traversal-ish input (`read_daily_note` via a
   strict `YYYY-MM-DD` regex, `read_wiki_page` via `os.path.realpath` + a `WIKI_DIR`-prefix check)
@@ -230,11 +240,11 @@ Things a fresh read of the individual files won't make obvious:
   long are append-ordered chronicles (`index.md`'s 현황 is a single ~5,000-char line), so the tail is
   the recent end — searching `드라마` used to surface only "9/7 시청 중(6화)" while the 9/9 완결 sat
   further along the same line.
-- **Prompts are data, not code.** `prompts/*.md` are loaded at runtime (`config.get_prompt`) and
+- **Prompts are data, not code.** `app/prompts/*.md` are loaded at runtime (`config.get_prompt`) and
   filled in with a trivial `{placeholder}` string-replace (`llm_engine.render_template` — not
   Jinja, no escaping, no conditionals). To change bot behavior/tone/output format, edit the `.md`
   files first; only touch the Python if the *data passed in* needs to change.
-- **`target_chat_id` (who proactive jobs message) lives as module state in `scheduler.py`,
+- **`target_chat_id` (who proactive jobs message) lives as module state in `app/scheduler.py`,
   defaulted at import time from `ALLOWED_TELEGRAM_USER_ID`.** A Telegram private-chat `chat_id`
   equals the other party's `user_id`, so this works for the single-user case this bot is built for.
   This default exists specifically so a bot restart doesn't leave proactive check-ins/midnight
@@ -242,14 +252,14 @@ Things a fresh read of the individual files won't make obvious:
   production once — see git log).
 - **No embeddings / vector DB.** This bot used to embed Daily Notes into ChromaDB for retrieval;
   that's fully removed. It still does a form of retrieval, just not vector-based — see
-  `wiki_reader.py` below.
+  `app/wiki_reader.py` below.
 - **Wiki maintenance and wiki reading are two separate, asymmetric relationships.** Building and
   updating `wiki/` (turning `raw/`/`Daily Notes/` into `wiki/나.md`, `wiki/people/*.md`, etc.) is
   entirely the job of a **completely separate project** — an LLM Wiki built and maintained by
   Claude Code sessions — which is not part of this repo; never write into `wiki/` from here. But
-  this bot *does* read `wiki/` at runtime, via `wiki_reader.py`:
+  this bot *does* read `wiki/` at runtime, via `app/wiki_reader.py`:
   - `get_wiki_profile()` reads `wiki/나.md` verbatim and replaces what used to be a static
-    `prompts/user_profile.md` (now deleted) in all three LLM call sites.
+    `app/prompts/user_profile.md` (now deleted) in all three LLM call sites.
   - `search_wiki()` matches wiki page **filenames** against the user's message text — no embeddings,
     just substring containment, relying on the wiki's own convention that a page's filename equals
     the `[[wikilink]]` text used to refer to it, so a mentioned name/place *is* the search key.
@@ -259,7 +269,7 @@ Things a fresh read of the individual files won't make obvious:
     empty/default output rather than erroring — don't add directory creation for it anywhere
     (`ensure_directories()` deliberately excludes `WIKI_DIR`; this bot must never create or write
     into wiki paths).
-- **`wiki_health.py` watches whether that separate wiki pipeline is actually running, because when it
+- **`app/wiki_health.py` watches whether that separate wiki pipeline is actually running, because when it
   fails it fails silently.** The vault's own 02:00 cron runs `claude -p "compile"`, and on
   2026-09-12 that run was cut off by an API 429 ("You've hit your session limit") while the cron
   script still logged `exit code: 0` — `claude -p` exits 0 even on an API error, so the exit code is
@@ -276,7 +286,7 @@ Things a fresh read of the individual files won't make obvious:
   is not ours and varies: JSON one-liner from `--output-format json`, plain prose from a manual run,
   or just a start line from an interrupted one), and an unreadable/reworded cursor line makes the
   check go silent rather than cry wolf — the wording belongs to `wiki-AGENTS.md`, not to this repo.
-  The alert job in `scheduler.py` writes the message to `chat_logs` but **deliberately skips
+  The alert job in `app/scheduler.py` writes the message to `chat_logs` but **deliberately skips
   `save_raw_chat_log`**: `raw/` is the compile's *input*, so logging "your compile failed" there
   would have the next compile ingest it as that day's diary content.
 - **`wiki-AGENTS.md` is a real, portable, committed copy of the wiki vault's operating rules**
@@ -293,6 +303,8 @@ Things a fresh read of the individual files won't make obvious:
 
 ## Testing
 
+- Tests import through the package (`from app import scheduler`, `from app.config import ...`) and
+  `conftest.py` puts the repo root on `sys.path`, so `pytest` must run from the repo root.
 - `tests/conftest.py` sets `OBSIDIAN_VAULT_PATH`/`DB_PATH`/`LOG_DIR` to a fresh temp directory
   *before any project module is imported*. This works because `python-dotenv`'s `load_dotenv()`
   defaults to `override=False`, so env vars set first win over `.env`. This is the only thing
@@ -307,7 +319,7 @@ Things a fresh read of the individual files won't make obvious:
   `_FakeProvider`/`_ToolCallingProvider`/`_FlakyToolProvider` in the same file) and monkeypatch
   `llm_engine.asyncio.sleep` (an async no-op) to skip real retry delays — all three functions are
   `async def`, so their tests are `async def test_...` too (`pytest.ini` sets `asyncio_mode = auto`,
-  no decorator needed) and call them with `await`. `bot.py`'s tests follow the same shape: any
+  no decorator needed) and call them with `await`. `app/bot.py`'s tests follow the same shape: any
   `process_user_message` fake assigned via `monkeypatch.setattr(bot, "process_user_message", ...)`
   must itself be `async def` since `handle_message` now `await`s it.
   `tests/test_llm_providers.py`

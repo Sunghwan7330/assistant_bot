@@ -3,8 +3,8 @@ import os
 import re
 from datetime import datetime
 from typing import Any, Dict, List, NamedTuple, Optional
-from config import OBSIDIAN_VAULT_PATH
-from logger import logger
+from app.config import OBSIDIAN_VAULT_PATH
+from app.logger import logger
 
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 

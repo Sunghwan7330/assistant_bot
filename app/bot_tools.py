@@ -13,8 +13,8 @@ tool-use 루프가 안 끊긴다.
 """
 from typing import Any, Dict
 
-from obsidian_writer import read_daily_note, search_daily_notes
-from wiki_reader import read_wiki_page, search_wiki_content
+from app.obsidian_writer import read_daily_note, search_daily_notes
+from app.wiki_reader import read_wiki_page, search_wiki_content
 
 # Claude의 input_schema, Gemini의 parameters_json_schema 둘 다 이 JSON Schema
 # 형식을 그대로 받아들인다.

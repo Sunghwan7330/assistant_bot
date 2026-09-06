@@ -1,5 +1,5 @@
-import llm_providers
-from llm_providers import GeminiProvider, ClaudeProvider, get_provider
+from app import llm_providers
+from app.llm_providers import GeminiProvider, ClaudeProvider, get_provider
 
 
 def test_get_provider_defaults_to_gemini(monkeypatch):

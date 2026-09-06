@@ -1,5 +1,5 @@
 import sys
-from config import (
+from app.config import (
     TELEGRAM_BOT_TOKEN,
     GEMINI_API_KEY,
     ANTHROPIC_API_KEY,
@@ -7,8 +7,8 @@ from config import (
     OBSIDIAN_VAULT_PATH,
     ensure_directories,
 )
-from logger import logger
-from bot import build_bot_app
+from app.logger import logger
+from app.bot import build_bot_app
 
 def warn_if_llm_api_key_missing():
     """

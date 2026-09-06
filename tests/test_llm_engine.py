@@ -1,7 +1,7 @@
 import pytest
 
-import llm_engine
-from llm_engine import (
+from app import llm_engine
+from app.llm_engine import (
     LLMJsonError,
     clean_json_text,
     parse_llm_json,
@@ -223,7 +223,7 @@ async def test_process_user_message_passes_working_tool_executor(monkeypatch, tm
     # generate_with_tools에 실제로 동작하는 tool_executor가 전달되는지 확인한다
     # (bot_tools.execute_tool -> obsidian_writer.read_daily_note까지 실제 파일 I/O로).
     import os
-    from config import OBSIDIAN_VAULT_PATH
+    from app.config import OBSIDIAN_VAULT_PATH
 
     daily_notes_dir = os.path.join(OBSIDIAN_VAULT_PATH, "Daily Notes")
     os.makedirs(daily_notes_dir, exist_ok=True)

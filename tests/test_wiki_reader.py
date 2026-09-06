@@ -3,8 +3,8 @@ import shutil
 
 import pytest
 
-from config import WIKI_DIR
-from wiki_reader import (
+from app.config import WIKI_DIR
+from app.wiki_reader import (
     DEFAULT_SCHEDULE_CONTEXT,
     DEFAULT_WIKI_PROFILE,
     get_schedule_context,

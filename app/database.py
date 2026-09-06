@@ -1,7 +1,7 @@
 import sqlite3
 from datetime import datetime
 from typing import Any, Dict, List, Optional
-from config import DB_PATH
+from app.config import DB_PATH
 
 def get_db_connection():
     conn = sqlite3.connect(DB_PATH)

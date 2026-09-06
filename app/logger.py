@@ -1,7 +1,7 @@
 import os
 import logging
 from logging.handlers import TimedRotatingFileHandler
-from config import LOG_DIR, NOTIFY_ERRORS_TO_TELEGRAM, ensure_directories
+from app.config import LOG_DIR, NOTIFY_ERRORS_TO_TELEGRAM, ensure_directories
 
 ensure_directories()
 

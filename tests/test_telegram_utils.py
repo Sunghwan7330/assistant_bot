@@ -9,8 +9,8 @@ from unittest.mock import AsyncMock
 import pytest
 from telegram.error import BadRequest, NetworkError
 
-import telegram_utils
-from telegram_utils import send_long_message
+from app import telegram_utils
+from app.telegram_utils import send_long_message
 
 
 async def test_send_long_message_splits_text_into_chunks():
