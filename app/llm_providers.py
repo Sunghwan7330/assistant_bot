@@ -91,6 +91,11 @@ class GeminiProvider:
         return response.text if response is not None else ""
 
 
+def _claude_text(response) -> str:
+    """Claude 응답에서 텍스트 블록만 이어붙인다 (tool_use 블록 등은 건너뛴다)."""
+    return "".join(block.text for block in response.content if block.type == "text")
+
+
 class ClaudeProvider:
     """
     Gemini의 response_mime_type="application/json" 같은 강제 JSON 모드는 안 쓴다.
@@ -111,7 +116,7 @@ class ClaudeProvider:
             output_config={"effort": "low" if json_mode else "medium"},
             messages=[{"role": "user", "content": prompt}]
         )
-        return "".join(block.text for block in response.content if block.type == "text")
+        return _claude_text(response)
 
     def generate_with_tools(
         self,
@@ -135,7 +140,7 @@ class ClaudeProvider:
                 messages=messages
             )
             if response.stop_reason != "tool_use":
-                return "".join(b.text for b in response.content if b.type == "text")
+                return _claude_text(response)
 
             messages.append({"role": "assistant", "content": response.content})
             tool_results = []
@@ -150,10 +155,11 @@ class ClaudeProvider:
             messages.append({"role": "user", "content": tool_results})
 
         logger.warning(f"[ClaudeProvider] tool-use 루프가 max_rounds({max_rounds})를 다 쓰고도 안 끝남")
-        return "".join(b.text for b in response.content if b.type == "text") if response is not None else ""
+        return _claude_text(response) if response is not None else ""
 
 
 def get_provider():
+    """LLM_PROVIDER 설정값으로 프로바이더를 고른다. 아는 값이 아니면 기본값(Gemini)."""
     if LLM_PROVIDER == "claude":
         return ClaudeProvider()
     return GeminiProvider()

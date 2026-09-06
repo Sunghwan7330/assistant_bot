@@ -30,7 +30,7 @@ from datetime import date, datetime, timedelta
 from typing import Optional
 
 from app.config import COMPILE_LOG_DIR, WIKI_DIR
-from app.logger import logger
+from app.file_utils import read_text_file
 
 # wiki/log.md 머리말의 `> **마지막으로 ingest "완전히 끝난 날" 기준: 2026-09-11**`에서
 # 날짜만 뽑는다. 문구 자체는 저쪽 프로젝트(wiki-AGENTS.md) 소유라 언제든 바뀔 수 있어서
@@ -43,20 +43,13 @@ _MAX_ERROR_CHARS = 200
 
 def _read_cursor_date() -> Optional[str]:
     """wiki/log.md의 ingest 커서 날짜(YYYY-MM-DD). 못 읽으면 None."""
-    path = os.path.join(WIKI_DIR, "log.md")
-    if not os.path.isfile(path):
+    text = read_text_file(os.path.join(WIKI_DIR, "log.md"), "[Wiki Health]")
+    if text is None:
         return None
-    try:
-        with open(path, "r", encoding="utf-8") as f:
-            for _ in range(_CURSOR_SCAN_LINES):
-                line = f.readline()
-                if not line:
-                    break
-                match = _CURSOR_RE.search(line)
-                if match:
-                    return match.group(1)
-    except OSError as e:
-        logger.warning(f"[Wiki Health] log.md 읽기 실패: {e}")
+    for line in text.splitlines()[:_CURSOR_SCAN_LINES]:
+        match = _CURSOR_RE.search(line)
+        if match:
+            return match.group(1)
     return None
 
 
@@ -77,11 +70,8 @@ def _compile_run_problem(path: str) -> Optional[str]:
     시작 줄만 있을 때도 있다. 그래서 (1) 종료 줄이 있는지, (2) JSON이 있으면 is_error가
     무엇인지 순으로 관대하게 본다. 종료 코드는 보지 않는다 — 항상 0이라 쓸모가 없다.
     """
-    try:
-        with open(path, "r", encoding="utf-8") as f:
-            text = f.read()
-    except OSError as e:
-        logger.warning(f"[Wiki Health] {path} 읽기 실패: {e}")
+    text = read_text_file(path, "[Wiki Health]")
+    if text is None:
         return None
 
     if "종료:" not in text:

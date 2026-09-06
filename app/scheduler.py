@@ -1,5 +1,14 @@
-import asyncio
+"""
+시간에 따라 도는 것 전부. APScheduler가 봇과 같은 asyncio 루프 위에서 네 가지 job을
+돌린다: 능동형 체크인(4회/일), 자정 일기 합성, 위키 갱신 점검(09:05), 알림 큐 폴링(1분).
+
+모든 job은 _send_to_user() 하나만 통해 사용자에게 말을 걸고, **전송이 성공한 뒤에야
+기록한다** — 순서가 반대면 사용자가 본 적도 없는 봇 발언이 raw/에 남아 다음 위키
+compile이 그걸 그날의 일과로 읽어간다.
+"""
 from datetime import datetime, timedelta
+from typing import Optional
+
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from telegram.ext import Application
 
@@ -18,10 +27,14 @@ from app.telegram_utils import send_long_message
 from app.wiki_health import check_wiki_health
 from app.logger import logger, notify_error
 
+DATE_FORMAT = "%Y-%m-%d"
+TIMESTAMP_FORMAT = "%Y-%m-%d %H:%M:%S"
+
 scheduler = AsyncIOScheduler()
 telegram_app: Application = None
 
-def _default_target_chat_id() -> int:
+
+def _default_target_chat_id() -> Optional[int]:
     """
     target_chat_id는 재시작할 때마다 메모리에서 초기화되는데, 사용자가 재시작 후
     아무 메시지도 보내지 않은 채 스케줄 job(자정 일기, 능동형 체크인)이 먼저 돌면
@@ -38,9 +51,59 @@ def _default_target_chat_id() -> int:
         logger.warning(f"[Scheduler]: ALLOWED_TELEGRAM_USER_ID가 숫자가 아닙니다: {ALLOWED_TELEGRAM_USER_ID}")
         return None
 
-target_chat_id: int = _default_target_chat_id()
 
-def init_scheduler(app: Application):
+target_chat_id: Optional[int] = _default_target_chat_id()
+
+
+def set_target_chat_id(chat_id: int) -> None:
+    global target_chat_id
+    target_chat_id = chat_id
+
+
+def get_target_chat_id() -> Optional[int]:
+    return target_chat_id
+
+
+def _can_send() -> bool:
+    """봇 객체와 보낼 곳이 둘 다 준비됐는지. 셋업 전에 job이 먼저 도는 일이 있다."""
+    return bool(telegram_app and target_chat_id)
+
+
+# ---------------------------------------------------------------------------
+# 스케줄 등록
+# ---------------------------------------------------------------------------
+
+def _register_jobs() -> None:
+    scheduler.remove_all_jobs()
+
+    # 1. 능동형 체크인 (하루 4회)
+    for sched in CHECKIN_SCHEDULES:
+        scheduler.add_job(
+            run_proactive_checkin_job,
+            'cron',
+            hour=sched["hour"],
+            minute=sched["minute"],
+            kwargs={"topic": sched["topic"]},
+            name=sched["name"]
+        )
+
+    # 2. 자정 일기 합성 (00:00)
+    scheduler.add_job(run_midnight_daily_note_job, 'cron', hour=0, minute=0, name="midnight_daily_note")
+
+    # 3. 위키 갱신 점검 (볼트의 02:00 compile cron이 끝난 뒤)
+    scheduler.add_job(
+        run_wiki_health_check_job,
+        'cron',
+        hour=WIKI_HEALTH_CHECK["hour"],
+        minute=WIKI_HEALTH_CHECK["minute"],
+        name="wiki_health_check"
+    )
+
+    # 4. 알림 큐 폴링 (1분마다)
+    scheduler.add_job(check_pending_reminders_job, 'interval', minutes=1, name="check_reminders")
+
+
+def init_scheduler(app: Application) -> None:
     global telegram_app
     telegram_app = app
 
@@ -52,57 +115,16 @@ def init_scheduler(app: Application):
     if scheduler.running:
         return
 
-    scheduler.remove_all_jobs()
-    
-    # 1. Schedule proactive checkins
-    for sched in CHECKIN_SCHEDULES:
-        scheduler.add_job(
-            run_proactive_checkin_job,
-            'cron',
-            hour=sched["hour"],
-            minute=sched["minute"],
-            kwargs={"topic": sched["topic"]},
-            name=sched["name"]
-        )
-        
-    # 2. Schedule Midnight Daily Note synthesis (00:00)
-    scheduler.add_job(
-        run_midnight_daily_note_job,
-        'cron',
-        hour=0,
-        minute=0,
-        name="midnight_daily_note"
-    )
-    
-    # 3. Schedule wiki health check (once a day, after the vault's 02:00 compile cron)
-    scheduler.add_job(
-        run_wiki_health_check_job,
-        'cron',
-        hour=WIKI_HEALTH_CHECK["hour"],
-        minute=WIKI_HEALTH_CHECK["minute"],
-        name="wiki_health_check"
-    )
-
-    # 4. Schedule Reminder queue check (every 1 minute)
-    scheduler.add_job(
-        check_pending_reminders_job,
-        'interval',
-        minutes=1,
-        name="check_reminders"
-    )
-    
+    _register_jobs()
     scheduler.start()
     logger.info("[Scheduler]: APScheduler initialized successfully.")
 
-def set_target_chat_id(chat_id: int):
-    global target_chat_id
-    target_chat_id = chat_id
 
-def get_target_chat_id() -> int:
-    return target_chat_id
+# ---------------------------------------------------------------------------
+# 전송 헬퍼
+# ---------------------------------------------------------------------------
 
-
-async def _send_to_user(text: str, parse_mode: str = None) -> None:
+async def _send_to_user(text: str, parse_mode: Optional[str] = None) -> None:
     """
     스케줄 job이 사용자에게 말을 거는 유일한 통로. 네 job(체크인/자정 일기/위키 점검/
     알림)이 전부 여기를 지나므로 telegram_utils.send_long_message의 보호 — 4000자
@@ -113,7 +135,7 @@ async def _send_to_user(text: str, parse_mode: str = None) -> None:
     재시도까지 소진되면 send_long_message가 예외를 올린다 — 호출자는 그걸 그대로
     전파시켜서 "전송 실패했으면 저장도 하지 않는다"를 지키게 한다.
     """
-    async def _send(chunk: str, pm):
+    async def _send(chunk: str, pm: Optional[str]) -> None:
         await telegram_app.bot.send_message(chat_id=target_chat_id, text=chunk, parse_mode=pm)
 
     await send_long_message(_send, text, parse_mode=parse_mode)
@@ -124,7 +146,7 @@ async def _notify_user_safely(text: str) -> None:
     이미 실패를 처리하는 중(except 블록)에 사용자에게 안내를 보낸다. 여기서 또
     예외가 나면 job의 except 밖으로 새어나가 APScheduler 로그에만 남으므로 삼킨다.
     """
-    if not telegram_app or not target_chat_id:
+    if not _can_send():
         return
     try:
         await _send_to_user(text, parse_mode=None)
@@ -132,41 +154,49 @@ async def _notify_user_safely(text: str) -> None:
         logger.warning(f"[오류 안내 전송 실패]: {e}")
 
 
+# ---------------------------------------------------------------------------
+# Job 1. 능동형 체크인
+# ---------------------------------------------------------------------------
+
 async def run_proactive_checkin_job(topic: str):
-    if not telegram_app or not target_chat_id:
+    if not _can_send():
         logger.info(f"[Scheduler]: Target chat_id not set yet. Skipping checkin: {topic}")
         return
-        
+
     try:
-        date_str = datetime.now().strftime("%Y-%m-%d")
-        today_facts = get_today_facts(date_str)
-        recent_logs = get_recent_chat_logs(limit=10)
-        
-        res = await evaluate_proactive_checkin(topic, today_facts, recent_logs)
-        if res.get("should_send") and res.get("message_to_send"):
-            msg = res["message_to_send"]
-            # 전송이 먼저, 기록이 나중이다. 반대 순서였을 때는 전송이 실패해도
-            # raw/에 이미 적힌 뒤라, 사용자가 본 적도 없는 봇 발언을 다음 02:00
-            # compile이 그날의 일과로 읽어 위키에 적어 넣었다.
-            await _send_to_user(msg)
-            save_chat_message("bot", msg)
-            save_raw_chat_log(date_str, "bot", msg)
-            logger.info(f"[Scheduler Proactive Sent]: {msg}")
+        date_str = datetime.now().strftime(DATE_FORMAT)
+        decision = await evaluate_proactive_checkin(topic, get_today_facts(date_str), get_recent_chat_logs(limit=10))
+        if not (decision.get("should_send") and decision.get("message_to_send")):
+            return
+
+        msg = decision["message_to_send"]
+        # 전송이 먼저, 기록이 나중이다. 반대 순서였을 때는 전송이 실패해도
+        # raw/에 이미 적힌 뒤라, 사용자가 본 적도 없는 봇 발언을 다음 02:00
+        # compile이 그날의 일과로 읽어 위키에 적어 넣었다.
+        await _send_to_user(msg)
+        save_chat_message("bot", msg)
+        save_raw_chat_log(date_str, "bot", msg)
+        logger.info(f"[Scheduler Proactive Sent]: {msg}")
     except Exception as e:
         await notify_error(telegram_app, target_chat_id, f"Proactive Checkin Job Error: {e}")
+
+
+# ---------------------------------------------------------------------------
+# Job 2. 자정 일기
+# ---------------------------------------------------------------------------
 
 async def run_midnight_daily_note_job():
     # date_str은 try 밖에서 만든다 — 실패 안내 문구에 날짜를 넣어야 하는데,
     # try 안에서 만들면 except에서 아직 바인딩 안 된 이름일 수 있다.
-    date_str = (datetime.now() - timedelta(days=1)).strftime("%Y-%m-%d")
+    date_str = (datetime.now() - timedelta(days=1)).strftime(DATE_FORMAT)
     try:
         today_facts = get_today_facts(date_str)
         chat_logs = get_today_chat_logs(date_str)
-        
+
         if not today_facts and not chat_logs:
             logger.info(f"[Midnight Job]: No facts or logs for {date_str}. Skipping.")
             return
-            
+
         note = await generate_daily_note_markdown(date_str, today_facts, chat_logs)
         file_path = save_daily_note_if_not_downgrade(date_str, note)
         if file_path is None:
@@ -181,7 +211,7 @@ async def run_midnight_daily_note_job():
 
         logger.info(f"[Midnight Job]: Daily Note generated and saved to {file_path}")
 
-        if telegram_app and target_chat_id:
+        if _can_send():
             # 자정 일기는 의도적으로 평문(parse_mode=None)으로 보낸다 — LLM이 생성한
             # 마크다운을 텔레그램 파서에 그대로 태우면 이스케이프 안 된 특수문자로
             # BadRequest가 날 수 있어서다. 예전엔 4000자 넘으면 [:3900]+"..."로 뒷부분을
@@ -200,6 +230,11 @@ async def run_midnight_daily_note_job():
             f"수집된 일과는 그대로 남아 있으니 /make_daily_note 로 다시 만들 수 있습니다."
         )
 
+
+# ---------------------------------------------------------------------------
+# Job 3. 위키 갱신 점검
+# ---------------------------------------------------------------------------
+
 async def run_wiki_health_check_job():
     """
     위키가 갱신되고 있는지 하루 한 번 확인하고, 문제가 있으면 알린다. 판단 로직은
@@ -212,7 +247,7 @@ async def run_wiki_health_check_job():
     자기가 방금 무슨 말을 했는지 알아야 하기 때문(get_recent_chat_logs가 대화 맥락으로
     쓴다).
     """
-    if not telegram_app or not target_chat_id:
+    if not _can_send():
         logger.info("[Wiki Health]: Target chat_id not set yet. Skipping check.")
         return
 
@@ -231,6 +266,10 @@ async def run_wiki_health_check_job():
         await notify_error(telegram_app, target_chat_id, f"Wiki Health Check Job Error: {e}")
 
 
+# ---------------------------------------------------------------------------
+# Job 4. 알림 큐
+# ---------------------------------------------------------------------------
+
 async def check_pending_reminders_job():
     """
     1분마다 도래한 알림을 보낸다. 순서(전송 -> is_sent 표시 -> 기록)와 알림별
@@ -247,12 +286,12 @@ async def check_pending_reminders_job():
     _send_to_user가 평문(parse_mode=None)으로 보내므로 문구에 마크다운 기호를 쓰지
     않는다 — 예전 "⏰ **[알림]**"은 별표가 그대로 화면에 보였다.
     """
-    if not telegram_app or not target_chat_id:
+    if not _can_send():
         return
 
-    now_iso = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    now = datetime.now()
     try:
-        due_list = get_due_reminders(now_iso)
+        due_list = get_due_reminders(now.strftime(TIMESTAMP_FORMAT))
     except Exception as e:
         logger.error(f"[Check Reminders Error]: 알림 큐 조회 실패: {e}")
         return
@@ -263,7 +302,7 @@ async def check_pending_reminders_job():
             await _send_to_user(msg, parse_mode=None)
             mark_reminder_sent(rem["id"])
             save_chat_message("bot", msg)
-            save_raw_chat_log(datetime.now().strftime("%Y-%m-%d"), "bot", msg)
+            save_raw_chat_log(datetime.now().strftime(DATE_FORMAT), "bot", msg)
             logger.info(f"[Reminder Sent]: {rem['content']}")
         except Exception as e:
             logger.error(f"[Check Reminders Error]: 알림 {rem['id']} 전송 실패, 다음 분에 재시도: {e}")
