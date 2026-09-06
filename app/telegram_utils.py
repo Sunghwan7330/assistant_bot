@@ -21,7 +21,7 @@ from typing import Awaitable, Callable, Optional
 
 from telegram.error import BadRequest, NetworkError, TimedOut
 
-from logger import logger
+from app.logger import logger
 
 SAFE_CHUNK_LEN = 4000  # 실제 한도(4096)보다 여유를 둔 분할 기준
 NETWORK_RETRIES = 2    # 네트워크 단절 시 추가 재시도 횟수 (최초 시도 제외)

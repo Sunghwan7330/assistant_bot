@@ -29,8 +29,8 @@ import re
 from datetime import date, datetime, timedelta
 from typing import Optional
 
-from config import COMPILE_LOG_DIR, WIKI_DIR
-from logger import logger
+from app.config import COMPILE_LOG_DIR, WIKI_DIR
+from app.logger import logger
 
 # wiki/log.md 머리말의 `> **마지막으로 ingest "완전히 끝난 날" 기준: 2026-09-11**`에서
 # 날짜만 뽑는다. 문구 자체는 저쪽 프로젝트(wiki-AGENTS.md) 소유라 언제든 바뀔 수 있어서

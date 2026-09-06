@@ -1,5 +1,5 @@
 """
-프로젝트 루트의 모듈(config, database, ...)들이 실제 .env 값 대신 격리된
+app 패키지의 모듈(app.config, app.database, ...)들이 실제 .env 값 대신 격리된
 임시 경로를 쓰도록, 어떤 프로젝트 모듈이든 import되기 전에 환경변수부터
 세팅한다. python-dotenv의 load_dotenv()는 기본적으로 이미 설정된 환경변수를
 덮어쓰지 않으므로(override=False), 여기서 먼저 값을 넣어두면 config.py가
@@ -28,8 +28,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import pytest
 
-from config import ensure_directories, DB_PATH
-from database import init_db
+from app.config import ensure_directories, DB_PATH
+from app.database import init_db
 
 
 @pytest.fixture(scope="session", autouse=True)

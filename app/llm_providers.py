@@ -15,14 +15,14 @@ from google import genai
 from google.genai import types as genai_types
 import anthropic
 
-from config import (
+from app.config import (
     GEMINI_API_KEY,
     GEMINI_MODEL,
     ANTHROPIC_API_KEY,
     CLAUDE_MODEL,
     LLM_PROVIDER,
 )
-from logger import logger
+from app.logger import logger
 
 ToolExecutor = Callable[[str, Dict[str, Any]], str]
 

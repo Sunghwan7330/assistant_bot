@@ -9,10 +9,10 @@ from unittest.mock import AsyncMock
 from freezegun import freeze_time
 from telegram.error import NetworkError
 
-import scheduler
-import telegram_utils
-from database import save_today_fact
-from obsidian_writer import DailyNote, read_daily_note, save_daily_note
+from app import scheduler
+from app import telegram_utils
+from app.database import save_today_fact
+from app.obsidian_writer import DailyNote, read_daily_note, save_daily_note
 
 
 def test_default_target_chat_id_parses_valid_numeric_id(monkeypatch):

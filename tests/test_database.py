@@ -3,8 +3,8 @@ import sqlite3
 import pytest
 from freezegun import freeze_time
 
-import database
-from database import (
+from app import database
+from app.database import (
     save_chat_message,
     get_recent_chat_logs,
     get_today_chat_logs,

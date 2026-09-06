@@ -2,8 +2,11 @@ import os
 from pathlib import Path
 from dotenv import load_dotenv
 
+# .env는 패키지(app/)가 아니라 프로젝트 루트에 있다.
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+
 # Load .env if present
-env_path = Path(__file__).parent / ".env"
+env_path = PROJECT_ROOT / ".env"
 load_dotenv(dotenv_path=env_path)
 
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
@@ -24,7 +27,7 @@ DB_PATH = os.getenv("DB_PATH", "assistant.db")
 LOG_DIR = os.getenv("LOG_DIR", "logs")
 NOTIFY_ERRORS_TO_TELEGRAM = os.getenv("NOTIFY_ERRORS_TO_TELEGRAM", "false").lower() == "true"
 
-PROMPTS_DIR = Path(__file__).parent / "prompts"
+PROMPTS_DIR = Path(__file__).resolve().parent / "prompts"
 
 # Proactive Check-in schedule times (Cron format: hour, minute)
 CHECKIN_SCHEDULES = [
@@ -46,7 +49,7 @@ def ensure_directories():
 
 def get_prompt(prompt_name: str) -> str:
     """
-    Reads prompt text from prompts/<prompt_name>.md
+    Reads prompt text from app/prompts/<prompt_name>.md
     """
     filepath = PROMPTS_DIR / f"{prompt_name}.md"
     if not filepath.exists():

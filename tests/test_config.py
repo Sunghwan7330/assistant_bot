@@ -1,4 +1,4 @@
-from config import get_prompt
+from app.config import get_prompt
 
 
 def test_get_prompt_reads_existing_prompt_file():

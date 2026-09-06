@@ -3,12 +3,12 @@ import json
 from datetime import datetime
 from typing import Dict, Any, List
 
-from config import get_prompt
-from logger import logger
-from obsidian_writer import DailyNote
-from wiki_reader import get_wiki_profile, search_wiki, get_schedule_context
-from llm_providers import get_provider
-from bot_tools import TOOL_SPECS, execute_tool
+from app.config import get_prompt
+from app.logger import logger
+from app.obsidian_writer import DailyNote
+from app.wiki_reader import get_wiki_profile, search_wiki, get_schedule_context
+from app.llm_providers import get_provider
+from app.bot_tools import TOOL_SPECS, execute_tool
 
 provider = get_provider()
 

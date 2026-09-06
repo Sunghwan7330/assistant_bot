@@ -12,14 +12,14 @@
    * 취조하듯 연달아 질문하거나 불필요한 미래 일정("점심 뭐 먹을 예정이에요?")을 사전 질의하지 않습니다.
    * 기록에 유용한 추천 정보 카테고리(a, b, c)를 친절하게 가이드합니다.
 
-2. **LLM Wiki 프로필 참조 (`wiki_reader.py`)**
+2. **LLM Wiki 프로필 참조 (`app/wiki_reader.py`)**
    * 정적 템플릿(`user_profile.md`) 대신 LLM Wiki가 계속 갱신하는 살아있는 프로필(`wiki/나.md`)을 매 대화마다 그대로 읽어와 씁니다. 뻔한 정보(평일 출근 여부, 루틴 등)를 중복해서 묻지 않습니다.
 
 3. **LLM Wiki 인물/장소/일 검색**
    * 대화 중 위키에 등재된 이름(`[[정승구]]`처럼 위키 파일명과 동일한 고유명사)이 언급되면 해당 페이지를 자동으로 찾아 대화 컨텍스트에 포함합니다. 임베딩·벡터DB 없이 파일명 매칭만으로 동작합니다.
    * 사용자가 날짜나 이름을 모른 채 물어보면("지난번에 간 그 식당 어디였지?") `search_memory` 도구가 위키 **내용**을 키워드로 훑습니다. 위키에서 한 건도 못 찾으면 Daily Note를 대신 검색합니다 — 위키는 새벽 compile 기준이라 오늘·어제 일이 아직 없기 때문입니다.
 
-4. **프롬프트 마크다운 분리 (`prompts/*.md`)**
+4. **프롬프트 마크다운 분리 (`app/prompts/*.md`)**
    * 페르소나, 대화 분석, 정기 체크포인트, 일기 합성 프롬프트를 완전 분리하여 코드 수정 없이 자유롭게 커스텀 및 확장할 수 있습니다.
 
 5. **과거 날짜 소급 일기 업데이트**
@@ -45,12 +45,12 @@
     * `start`/`stop`/`restart`/`status`로 봇을 관리하며, PID가 죽은 프로세스의 것을 재사용한 다른 무관한 프로세스와 우연히 겹치는 경우까지 커맨드라인을 확인해 걸러냅니다.
 
 12. **LLM 프로바이더 선택 (Gemini / Claude)**
-    * `LLM_PROVIDER` 환경변수 하나로 Google Gemini와 Claude API(`llm_providers.py`) 사이를 전환합니다. `process_user_message`/`evaluate_proactive_checkin`/`generate_daily_note_markdown` 등 나머지 코드는 어느 쪽을 쓰는지 몰라도 되게 분리돼 있습니다.
+    * `LLM_PROVIDER` 환경변수 하나로 Google Gemini와 Claude API(`app/llm_providers.py`) 사이를 전환합니다. `process_user_message`/`evaluate_proactive_checkin`/`generate_daily_note_markdown` 등 나머지 코드는 어느 쪽을 쓰는지 몰라도 되게 분리돼 있습니다.
 
-13. **LLM Wiki 갱신 실패 감지 (`wiki_health.py`)**
+13. **LLM Wiki 갱신 실패 감지 (`app/wiki_health.py`)**
     * 위키 갱신은 볼트의 02:00 cron이 담당하는데, 실패해도 조용히 넘어갑니다(`claude -p`가 API 오류에도 종료 코드 0을 냅니다). 매일 09:05에 ① `wiki/log.md`의 ingest 커서가 어제까지 와 있는지 ② 오늘자 compile 로그가 정상 종료됐는지를 확인해, 문제가 있으면 텔레그램으로 알립니다. 위키가 멈추면 체크인이 참고하는 일정·기념일과 과거 검색 결과가 같이 낡기 때문입니다.
 
-14. **필요할 때만 실제로 과거 기록을 열어보는 멀티턴 tool use (`bot_tools.py`)**
+14. **필요할 때만 실제로 과거 기록을 열어보는 멀티턴 tool use (`app/bot_tools.py`)**
     * "8월 15일 일기 알려줘" 같은 요청엔 `read_daily_note`/`read_wiki_page` 도구를, "지난번에 간 그 식당" 같이 날짜를 모르는 요청엔 `search_memory` 도구를 LLM이 직접 호출해서 실제 파일을 읽고 답합니다. 도구가 필요 없는 평범한 메시지는 지금까지처럼 한 번의 호출로 끝나서 속도/비용 변화가 없고, Gemini/Claude 양쪽 다 동일한 도구 스펙을 공유합니다.
 
 ---
@@ -59,42 +59,50 @@
 
 ```
 telegram_assistant_bot/
-├── config.py             # 설정 파일 (체크인 시간, 경로, 환경변수)
-├── database.py           # SQLite 연동 (대화 로그, today_facts, 알림 큐)
-├── llm_engine.py         # 프롬프트 렌더링, 소급 분석 (provider는 llm_providers에 위임)
-├── llm_providers.py      # Gemini/Claude 프로바이더 추상화 (LLM_PROVIDER로 전환)
-├── bot_tools.py          # Gemini/Claude 공용 tool 스펙 + 실행 디스패처 (read_daily_note, read_wiki_page, search_memory)
-├── obsidian_writer.py    # 옵시디언 마크다운 일기/raw 로그 저장 + read_daily_note, search_daily_notes
-├── wiki_reader.py        # LLM Wiki 읽기 전용 참조 (프로필, 파일명/내용 검색, read_wiki_page)
-├── wiki_health.py        # LLM Wiki 갱신 실패 감지 (커서 지연 / compile 로그 오류)
-├── scheduler.py          # APScheduler 기반 정기 체크포인트 및 자정 일기 트리거
-├── bot.py                # 텔레그램 봇 이벤트 핸들러 및 에러 처리
-├── logger.py             # 일간 회전 로깅 및 텔레그램 에러 알림 핸들러
-├── main.py               # 메인 실행 엔트리포인트
-├── bot.sh                # start/stop/restart/status 실행 스크립트
-├── wiki-AGENTS.md        # LLM Wiki 볼트용 운영 규칙 (범용, 실제 볼트에 복사해서 씀)
-├── prompts/              # 커스터마이징 가능한 프롬프트 마크다운 디렉터리
-│   ├── persona.md        # 비서 페르소나 및 대화 원칙
-│   ├── process_message.md# 대화 분석 및 소급 날짜 추출 프롬프트
-│   ├── proactive_checkin.md # 정기 체크포인트 판단 프롬프트
-│   └── daily_note.md     # 자정 마크다운 일기 합성 프롬프트
-├── tests/                # 유닛 테스트 (pytest)
-│   ├── conftest.py       # 테스트용 임시 경로 격리, DB 초기화/정리 fixture
+├── app/                      # 봇 애플리케이션 패키지 (모든 파이썬 모듈)
+│   ├── __init__.py
+│   ├── config.py             # 설정 파일 (체크인 시간, 경로, 환경변수)
+│   ├── database.py           # SQLite 연동 (대화 로그, today_facts, 알림 큐)
+│   ├── llm_engine.py         # 프롬프트 렌더링, 소급 분석 (provider는 llm_providers에 위임)
+│   ├── llm_providers.py      # Gemini/Claude 프로바이더 추상화 (LLM_PROVIDER로 전환)
+│   ├── bot_tools.py          # Gemini/Claude 공용 tool 스펙 + 실행 디스패처 (read_daily_note, read_wiki_page, search_memory)
+│   ├── obsidian_writer.py    # 옵시디언 마크다운 일기/raw 로그 저장 + read_daily_note, search_daily_notes
+│   ├── wiki_reader.py        # LLM Wiki 읽기 전용 참조 (프로필, 파일명/내용 검색, read_wiki_page)
+│   ├── wiki_health.py        # LLM Wiki 갱신 실패 감지 (커서 지연 / compile 로그 오류)
+│   ├── scheduler.py          # APScheduler 기반 정기 체크포인트 및 자정 일기 트리거
+│   ├── bot.py                # 텔레그램 봇 이벤트 핸들러 및 에러 처리
+│   ├── telegram_utils.py     # 긴 메시지 분할 전송 + 재시도 (bot/scheduler 공용 발신 경로)
+│   ├── logger.py             # 일간 회전 로깅 및 텔레그램 에러 알림 핸들러
+│   └── prompts/              # 커스터마이징 가능한 프롬프트 마크다운 디렉터리
+│       ├── persona.md        # 비서 페르소나 및 대화 원칙
+│       ├── process_message.md# 대화 분석 및 소급 날짜 추출 프롬프트
+│       ├── proactive_checkin.md # 정기 체크포인트 판단 프롬프트
+│       └── daily_note.md     # 자정 마크다운 일기 합성 프롬프트
+├── tests/                    # 유닛 테스트 (pytest)
+│   ├── conftest.py           # 테스트용 임시 경로 격리, DB 초기화/정리 fixture
 │   ├── test_bot.py
 │   ├── test_bot_tools.py
 │   ├── test_config.py
 │   ├── test_database.py
 │   ├── test_llm_engine.py
 │   ├── test_llm_providers.py
+│   ├── test_main.py
 │   ├── test_obsidian_writer.py
 │   ├── test_scheduler.py
+│   ├── test_telegram_utils.py
+│   ├── test_wiki_health.py
 │   └── test_wiki_reader.py
-├── pytest.ini            # pytest 설정
-├── .env                  # 환경 변수 (API Key, Vault 경로 등)
-├── .env.example          # 환경 변수 샘플 예시
-├── requirements.txt      # 파이썬 의존성 목록
-├── requirements-dev.txt  # 테스트 등 개발용 의존성 (pytest, freezegun 등)
-└── venv/                 # 파이썬 가상환경
+├── main.py                   # 메인 실행 엔트리포인트 (app 패키지를 부팅)
+├── bot.sh                    # start/stop/restart/status 실행 스크립트
+├── wiki-AGENTS.md            # LLM Wiki 볼트용 운영 규칙 (범용, 실제 볼트에 복사해서 씀)
+├── pytest.ini                # pytest 설정
+├── .env                      # 환경 변수 (API Key, Vault 경로 등)
+├── .env.example              # 환경 변수 샘플 예시
+├── requirements.txt          # 파이썬 의존성 목록
+├── requirements-dev.txt      # 테스트 등 개발용 의존성 (pytest, freezegun 등)
+├── assistant.db              # SQLite DB (DB_PATH 기본값, 실행 디렉터리 기준)
+├── logs/                     # 봇 stdout/stderr + 앱 로그
+└── venv/                     # 파이썬 가상환경
 ```
 
 ---
@@ -124,7 +132,7 @@ LOG_DIR=logs
 NOTIFY_ERRORS_TO_TELEGRAM=true
 ```
 
-> `LLM_PROVIDER=claude`로 바꾸면 `ANTHROPIC_API_KEY`만 있으면 되고 `GEMINI_API_KEY`는 없어도 됩니다(반대도 마찬가지). 프롬프트(`prompts/*.md`)는 두 프로바이더가 공유합니다 — Claude는 별도 구조화 출력 API 없이, 프롬프트의 "JSON으로 답하라" 지시와 기존 코드펜스 제거 로직에 그대로 의존합니다.
+> `LLM_PROVIDER=claude`로 바꾸면 `ANTHROPIC_API_KEY`만 있으면 되고 `GEMINI_API_KEY`는 없어도 됩니다(반대도 마찬가지). 프롬프트(`app/prompts/*.md`)는 두 프로바이더가 공유합니다 — Claude는 별도 구조화 출력 API 없이, 프롬프트의 "JSON으로 답하라" 지시와 기존 코드펜스 제거 로직에 그대로 의존합니다.
 
 > `ALLOWED_TELEGRAM_USER_ID`는 접근 제한뿐 아니라 재기동 직후 능동형 알림을 보낼 대상(10번 특징)을 정하는 데도 쓰입니다. 비워두면 봇을 아무나 쓸 수 있게 되고, 재시작 후 사용자가 첫 메시지를 보내기 전까지는 능동형 알림/자정 일기 전송이 스킵됩니다. 개인용으로 쓸 거라면 본인의 텔레그램 숫자 ID로 채워두세요.
 >

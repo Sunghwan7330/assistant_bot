@@ -3,8 +3,8 @@ from datetime import datetime, timedelta
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from telegram.ext import Application
 
-from config import CHECKIN_SCHEDULES, ALLOWED_TELEGRAM_USER_ID, WIKI_HEALTH_CHECK
-from database import (
+from app.config import CHECKIN_SCHEDULES, ALLOWED_TELEGRAM_USER_ID, WIKI_HEALTH_CHECK
+from app.database import (
     get_today_facts,
     get_recent_chat_logs,
     get_today_chat_logs,
@@ -12,11 +12,11 @@ from database import (
     get_due_reminders,
     mark_reminder_sent
 )
-from llm_engine import evaluate_proactive_checkin, generate_daily_note_markdown
-from obsidian_writer import save_daily_note_if_not_downgrade, save_raw_chat_log
-from telegram_utils import send_long_message
-from wiki_health import check_wiki_health
-from logger import logger, notify_error
+from app.llm_engine import evaluate_proactive_checkin, generate_daily_note_markdown
+from app.obsidian_writer import save_daily_note_if_not_downgrade, save_raw_chat_log
+from app.telegram_utils import send_long_message
+from app.wiki_health import check_wiki_health
+from app.logger import logger, notify_error
 
 scheduler = AsyncIOScheduler()
 telegram_app: Application = None
