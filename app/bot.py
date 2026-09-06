@@ -1,5 +1,11 @@
+"""
+텔레그램 핸들러 모음. 들어오는 업데이트(메시지/명령어/첨부)를 받아 저장·LLM 처리·
+응답까지 하고, build_bot_app()으로 python-telegram-bot Application을 조립한다.
+"""
 from datetime import datetime
 from functools import wraps
+from typing import Any, List, Optional
+
 from telegram import Update
 from telegram.error import Conflict, NetworkError, TimedOut
 from telegram.ext import (
@@ -32,13 +38,74 @@ from app.scheduler import init_scheduler, set_target_chat_id, get_target_chat_id
 from app.telegram_utils import send_long_message
 from app.logger import logger, notify_error
 
-async def is_user_allowed(update: Update) -> bool:
-    if not ALLOWED_TELEGRAM_USER_ID:
-        return True
-    user_id = str(update.effective_user.id)
-    return user_id == str(ALLOWED_TELEGRAM_USER_ID)
+DATE_FORMAT = "%Y-%m-%d"
+RECENT_HISTORY_LIMIT = 12
+
+
+# ---------------------------------------------------------------------------
+# 사용자에게 보내는 고정 문구
+# ---------------------------------------------------------------------------
 
 USER_FACING_ERROR = "⚠️ 죄송합니다, 요청을 처리하지 못했습니다. 잠시 후 다시 시도해 주세요."
+
+WELCOME_TEXT = (
+    "안녕하세요! 당신의 일상을 함께하고 기록하는 **능동형 개인 비서 봇**입니다. 😊\n\n"
+    "• 평소처럼 편하게 대화하시면 됩니다.\n"
+    "• 매일 자정, 수집된 일과가 **옵시디언 일기**로 자동 기록되어 텔레그램으로 전달됩니다.\n"
+    "• 과거 일정(\"어제 XX 만남\", \"8월 10일에 제주도 갔다옴\")을 말씀하시면 과거 일기도 업데이트됩니다.\n\n"
+    "명령어 목록:\n"
+    "/summary - 오늘 현재까지 수집된 일과 요약 보기\n"
+    "/make_daily_note - 지금 즉시 오늘 일기 옵시디언 생성 및 전송\n"
+    "/reminders - 예약된 알림 목록 보기\n"
+    "/cancel_reminder <번호> - 예약된 알림 취소\n"
+    "/help - 도움말"
+)
+
+HELP_TEXT = (
+    "💡 **비서 봇 사용 가이드**\n\n"
+    "1. **일상 대화**: 출근, 식사, 약속, 기분 등을 자유롭게 공유해 주세요.\n"
+    "2. **과거 소급 일기**: \"어제 OO 만났어\" 라고 말하면 과거 날짜의 일기도 자동 업데이트됩니다.\n"
+    "3. **과거 검색**: \"지난번에 간 식당 어디였지?\" 하고 물어보시면 LLM Wiki와 과거 일기를 검색해 드립니다.\n"
+    "4. **스마트 알림**: \"내일 3시에 미팅 알림해줘\" 라고 말해보세요. "
+    "예약된 알림은 /reminders 로 확인하고 /cancel_reminder 로 취소합니다.\n\n"
+    "※ 아직 글만 읽을 수 있습니다. 사진·음성에 캡션을 달아주시면 그 캡션은 기록됩니다."
+)
+
+UNKNOWN_COMMAND_TEXT = (
+    "❓ 모르는 명령어입니다.\n\n"
+    "/summary — 오늘 수집된 일과 요약\n"
+    "/make_daily_note — 지금 즉시 오늘 일기 생성\n"
+    "/reminders — 예약된 알림 목록\n"
+    "/cancel_reminder <번호> — 예약된 알림 취소\n"
+    "/help — 도움말\n\n"
+    "명령어가 아니어도 그냥 편하게 말씀하시면 기록해 드립니다."
+)
+
+CANCEL_REMINDER_USAGE = "사용법: /cancel_reminder <번호>\n번호는 /reminders 로 확인하세요."
+
+
+# ---------------------------------------------------------------------------
+# 전송 헬퍼
+# ---------------------------------------------------------------------------
+
+async def reply_safely(message, text: str, parse_mode: Optional[str] = "Markdown"):
+    """
+    사용자에게 답장하는 유일한 통로. 그냥 reply_text(parse_mode="Markdown") 한 줄이던
+    시절엔 세 가지로 죽을 수 있었다: (1) 4096자 길이 한도 초과, (2) LLM/사용자 텍스트에
+    섞인 Markdown 특수문자로 인한 파싱 실패(BadRequest), (3) 일시적 네트워크 단절
+    (NetworkError/TimedOut — PTB가 httpx.ConnectError 등을 감싸서 던진다). 셋 다 그 턴의
+    봇 응답이 통째로 전달되지 않는 결과로 이어졌다 (2026-09-04 20:26 실사례: fact는
+    저장됐지만 응답 전송만 실패).
+
+    실제 청크 분할/재시도 로직은 telegram_utils.send_long_message에 있다 —
+    scheduler.py의 자정 일기 전송도 같은 걸 쓰므로 여기는 Message.reply_text에 맞춘
+    얇은 래퍼일 뿐이다.
+    """
+    await send_long_message(
+        lambda chunk, pm: message.reply_text(chunk, parse_mode=pm),
+        text,
+        parse_mode,
+    )
 
 
 async def apologize_safely(update: Update):
@@ -64,14 +131,24 @@ async def apologize_safely(update: Update):
         logger.warning(f"[오류 안내 전송 실패]: {e}")
 
 
+# ---------------------------------------------------------------------------
+# 핸들러 공통 껍데기
+# ---------------------------------------------------------------------------
+
+async def is_user_allowed(update: Update) -> bool:
+    if not ALLOWED_TELEGRAM_USER_ID:
+        return True
+    user_id = str(update.effective_user.id)
+    return user_id == str(ALLOWED_TELEGRAM_USER_ID)
+
+
 def guarded(label: str):
     """
-    커맨드/메시지 핸들러 5개(start/help/summary/make_daily_note/handle_message)가
-    전부 "허용된 사용자인지 확인 -> 본문 실행 -> 실패하면 notify_error"라는 같은
-    껍데기를 그대로 복붙하고 있었다. 그 껍데기를 여기로 뽑아서, 각 핸들러 본문엔
-    실제 로직만 남긴다 — 새 핸들러를 추가할 때 인증 체크나 에러 처리를 깜빡할
-    여지도 없앤다. label은 기존 notify_error 메시지 접두어(예: "Start command
-    error")를 그대로 유지해 로그 grep 습관이 안 깨지게 했다.
+    모든 커맨드/메시지 핸들러가 "허용된 사용자인지 확인 -> 본문 실행 -> 실패하면
+    운영자에게 로그 + 사용자에게 사과"라는 같은 껍데기를 그대로 복붙하고 있었다.
+    그 껍데기를 여기로 뽑아서 각 핸들러엔 실제 로직만 남긴다 — 새 핸들러를 추가할 때
+    인증 체크나 에러 처리를 깜빡할 여지도 없앤다. label은 기존 notify_error 메시지
+    접두어(예: "Start command error")를 그대로 유지해 로그 grep 습관이 안 깨지게 했다.
     """
     def decorator(handler):
         @wraps(handler)
@@ -87,77 +164,46 @@ def guarded(label: str):
         return wrapper
     return decorator
 
-async def reply_safely(message, text: str, parse_mode: str = "Markdown"):
-    """
-    handle_message의 마지막 응답 전송이 그동안 그냥 reply_text(parse_mode="Markdown")
-    한 줄이었던 탓에 세 가지로 죽을 수 있었다: (1) 4096자 길이 한도 초과, (2) LLM/사용자
-    텍스트에 섞인 Markdown 특수문자로 인한 파싱 실패(BadRequest), (3) 일시적 네트워크
-    단절(NetworkError/TimedOut — PTB가 httpx.ConnectError 등을 감싸서 던진다). 셋 다
-    handle_message의 바깥 try/except에 잡혀 그 턴의 봇 응답이 사용자에게 통째로 전달되지
-    않는 결과로 이어졌다(2026-09-04 20:26 실사례: fact는 저장됐지만 응답 전송만 실패).
-    실제 청크 분할/재시도 로직은 telegram_utils.send_long_message에 있다 — scheduler.py의
-    자정 일기 전송도 같은 걸 쓰므로 이 함수는 Message.reply_text에 맞춘 얇은 래퍼일 뿐이다.
-    """
-    await send_long_message(
-        lambda chunk, pm: message.reply_text(chunk, parse_mode=pm),
-        text,
-        parse_mode,
-    )
+
+# ---------------------------------------------------------------------------
+# 명령어 핸들러
+# ---------------------------------------------------------------------------
 
 @guarded("Start command error")
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    chat_id = update.effective_chat.id
-    set_target_chat_id(chat_id)
+    set_target_chat_id(update.effective_chat.id)
+    await update.message.reply_text(WELCOME_TEXT, parse_mode="Markdown")
 
-    welcome_text = (
-        "안녕하세요! 당신의 일상을 함께하고 기록하는 **능동형 개인 비서 봇**입니다. 😊\n\n"
-        "• 평소처럼 편하게 대화하시면 됩니다.\n"
-        "• 매일 자정, 수집된 일과가 **옵시디언 일기**로 자동 기록되어 텔레그램으로 전달됩니다.\n"
-        "• 과거 일정(\"어제 XX 만남\", \"8월 10일에 제주도 갔다옴\")을 말씀하시면 과거 일기도 업데이트됩니다.\n\n"
-        "명령어 목록:\n"
-        "/summary - 오늘 현재까지 수집된 일과 요약 보기\n"
-        "/make_daily_note - 지금 즉시 오늘 일기 옵시디언 생성 및 전송\n"
-        "/reminders - 예약된 알림 목록 보기\n"
-        "/cancel_reminder <번호> - 예약된 알림 취소\n"
-        "/help - 도움말"
-    )
-    await update.message.reply_text(welcome_text, parse_mode="Markdown")
 
 @guarded("Help command error")
 async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    help_text = (
-        "💡 **비서 봇 사용 가이드**\n\n"
-        "1. **일상 대화**: 출근, 식사, 약속, 기분 등을 자유롭게 공유해 주세요.\n"
-        "2. **과거 소급 일기**: \"어제 OO 만났어\" 라고 말하면 과거 날짜의 일기도 자동 업데이트됩니다.\n"
-        "3. **과거 검색**: \"지난번에 간 식당 어디였지?\" 하고 물어보시면 LLM Wiki와 과거 일기를 검색해 드립니다.\n"
-        "4. **스마트 알림**: \"내일 3시에 미팅 알림해줘\" 라고 말해보세요. "
-        "예약된 알림은 /reminders 로 확인하고 /cancel_reminder 로 취소합니다.\n\n"
-        "※ 아직 글만 읽을 수 있습니다. 사진·음성에 캡션을 달아주시면 그 캡션은 기록됩니다."
-    )
-    await update.message.reply_text(help_text, parse_mode="Markdown")
+    await update.message.reply_text(HELP_TEXT, parse_mode="Markdown")
+
 
 @guarded("Summary command error")
 async def summary_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    date_str = datetime.now().strftime("%Y-%m-%d")
+    date_str = datetime.now().strftime(DATE_FORMAT)
     facts = get_today_facts(date_str)
 
     if not facts:
         await update.message.reply_text(f"📝 **[{date_str}]** 아직 오늘 수집된 일과 정보가 없습니다.")
         return
 
-    summary_text = f"📝 **[{date_str}] 오늘 수집된 일과 정보**:\n\n"
-    summary_text += "\n".join([f"• {f}" for f in facts])
-    await update.message.reply_text(summary_text, parse_mode="Markdown")
+    body = "\n".join(f"• {f}" for f in facts)
+    await update.message.reply_text(
+        f"📝 **[{date_str}] 오늘 수집된 일과 정보**:\n\n{body}", parse_mode="Markdown"
+    )
+
 
 @guarded("Make daily note error")
 async def make_daily_note_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    date_str = datetime.now().strftime("%Y-%m-%d")
-    today_facts = get_today_facts(date_str)
-    chat_logs = get_today_chat_logs(date_str)
+    date_str = datetime.now().strftime(DATE_FORMAT)
 
     await update.message.reply_text("✍️ 오늘 일기를 옵시디언 문서로 합성 중입니다...")
 
-    note = await generate_daily_note_markdown(date_str, today_facts, chat_logs)
+    note = await generate_daily_note_markdown(
+        date_str, get_today_facts(date_str), get_today_chat_logs(date_str)
+    )
     file_path = save_daily_note_if_not_downgrade(date_str, note)
 
     if file_path is None:
@@ -173,8 +219,11 @@ async def make_daily_note_command(update: Update, context: ContextTypes.DEFAULT_
 
     # 예전엔 4000자 넘으면 뒷부분을 그냥 [:3900]+"..."로 잘라 버렸다 — reply_safely를
     # 쓰면 내용 손실 없이 여러 메시지로 나눠 보내고, 네트워크 재시도 보호도 같이 받는다.
-    reply_msg = f"✅ **일기 작성 완결 및 옵시디언 저장 완료!**\n저장 경로: `{file_path}`\n\n---\n{note.markdown}"
-    await reply_safely(update.message, reply_msg)
+    await reply_safely(
+        update.message,
+        f"✅ **일기 작성 완결 및 옵시디언 저장 완료!**\n저장 경로: `{file_path}`\n\n---\n{note.markdown}",
+    )
+
 
 @guarded("Reminders command error")
 async def reminders_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -187,8 +236,7 @@ async def reminders_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await reply_safely(update.message, "⏰ 예약된 알림이 없습니다.", parse_mode=None)
         return
 
-    lines = [f"{r['id']}. {r['target_time']} — {r['content']}" for r in pending]
-    body = "\n".join(lines)
+    body = "\n".join(f"{r['id']}. {r['target_time']} — {r['content']}" for r in pending)
     await reply_safely(
         update.message,
         f"⏰ 예약된 알림 {len(pending)}건\n\n{body}\n\n취소: /cancel_reminder <번호>",
@@ -204,11 +252,7 @@ async def cancel_reminder_command(update: Update, context: ContextTypes.DEFAULT_
     """
     args = context.args if getattr(context, "args", None) else []
     if len(args) != 1 or not args[0].lstrip("-").isdigit():
-        await reply_safely(
-            update.message,
-            "사용법: /cancel_reminder <번호>\n번호는 /reminders 로 확인하세요.",
-            parse_mode=None,
-        )
+        await reply_safely(update.message, CANCEL_REMINDER_USAGE, parse_mode=None)
         return
 
     cancelled = cancel_reminder(int(args[0]))
@@ -228,9 +272,111 @@ async def cancel_reminder_command(update: Update, context: ContextTypes.DEFAULT_
     )
 
 
-@guarded("Handle message error")
-async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await process_text_message(update, update.message.text)
+@guarded("Unknown command error")
+async def unknown_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """
+    등록되지 않은 /명령어. 예전엔 어떤 핸들러도 매칭되지 않아 조용히 무시됐고,
+    오타 하나에 봇이 먹통이 된 것처럼 보였다. 반드시 모든 CommandHandler 뒤에
+    등록해야 한다 (PTB는 같은 group 안에서 처음 매칭된 핸들러 하나만 실행한다).
+    """
+    await reply_safely(update.message, UNKNOWN_COMMAND_TEXT, parse_mode=None)
+
+
+# ---------------------------------------------------------------------------
+# 메시지 처리
+# ---------------------------------------------------------------------------
+
+def _record_message(date_str: str, sender: str, text: str) -> None:
+    """대화 한 줄을 두 군데에 남긴다: DB(chat_logs)와 볼트의 raw/YYYY-MM-DD.md.
+    raw/는 별도 LLM Wiki 프로젝트의 compile 입력이라 append만 하고 절대 고쳐 쓰지 않는다."""
+    save_chat_message(sender, text)
+    save_raw_chat_log(date_str, sender, text)
+
+
+def _resolve_target_date(raw_target_date: Any, today_date_str: str) -> str:
+    """
+    LLM이 고른 기록 대상 날짜. "어제 XX 했어"처럼 과거를 말하면 그 날짜가 온다.
+    형식이 보장되지 않는 값이라(파일 경로로 쓰인다) 검증하고, 이상하면 오늘로 돌린다.
+    """
+    if is_valid_date_str(raw_target_date):
+        return raw_target_date
+    logger.warning(
+        f"[target_date invalid] LLM이 잘못된 형식의 target_date를 반환함: {raw_target_date!r} — 오늘 날짜로 대체"
+    )
+    return today_date_str
+
+
+def _save_new_facts(date_str: str, extracted_facts: List[str], known_facts: List[str]) -> int:
+    """
+    아직 저장되지 않은 fact만 저장하고, 새로 저장한 개수를 돌려준다.
+
+    known_facts는 복사해서 쓴다 — 원본을 그대로 참조하면 호출자가 넘긴 리스트까지
+    같이 바뀐다. 저장할 때마다 사본에 더해두므로, 같은 턴 안에서 겹치는 fact가 또
+    나와도 중복 저장되지 않는다.
+    """
+    known = list(known_facts)
+    saved = 0
+    for fact in extracted_facts:
+        if not fact or fact in known:
+            continue
+        save_today_fact(date_str, fact)
+        known.append(fact)
+        saved += 1
+        logger.info(f"[Fact Extracted for {date_str}]: {fact}")
+    return saved
+
+
+async def _regenerate_past_note(date_str: str) -> str:
+    """
+    과거 날짜에 fact가 추가됐을 때 그 날 일기를 다시 합성해 덮어쓴다.
+    사용자에게 덧붙일 안내 문구를 돌려준다.
+
+    폴백 본문으로 기존 과거 일기를 덮어쓰지 않는다. 2026-08-24 20:30에 정확히 이
+    경로가 429 3연속 실패 후 폴백으로 2026-08-23.md(정상 합성본 1,999자)를 455자
+    fact 나열로 덮어썼고, 20일 넘게 그 상태로 남아 위키까지 그걸 ingest했다.
+    """
+    note = await generate_daily_note_markdown(
+        date_str, get_today_facts(date_str), get_today_chat_logs(date_str)
+    )
+    if save_daily_note_if_not_downgrade(date_str, note) is None:
+        return (
+            f"\n\n📅 **[{date_str}]** 말씀하신 내용은 기록했지만, 일기 본문 재생성에 "
+            "실패해 기존 일기는 그대로 두었습니다. 나중에 다시 만들면 반영됩니다."
+        )
+    return f"\n\n📅 **[{date_str} 과거 일기 업데이트]** 수집된 내용이 해당 날짜 일기에 소급 반영되었습니다."
+
+
+def _schedule_reminder(reminder_intent: Any) -> str:
+    """
+    LLM이 알림 의도를 잡아냈으면 예약하고, 사용자에게 덧붙일 안내 문구를 돌려준다.
+    예약할 게 없으면 빈 문자열.
+
+    예전엔 LLM이 준 시각을 그대로 저장했다. get_due_reminders가 시각을 문자열로
+    비교하므로 "내일 15시" 같은 값은 어떤 날짜보다도 큰 값이 되어 영원히 울리지
+    않았다 — "예약되었습니다"라고 답해놓고서. 이제 add_reminder가 거부하고, 그
+    사실을 사용자에게 그대로 전한다.
+    """
+    if not isinstance(reminder_intent, dict):
+        return ""
+
+    target_time = reminder_intent.get("target_time")
+    content = reminder_intent.get("content")
+    if not target_time or not content:
+        return ""
+
+    try:
+        reminder_id = add_reminder(target_time, content)
+    except ValueError as e:
+        logger.warning(f"[reminder_intent invalid] 알림 예약 실패: {e}")
+        return (
+            f"\n\n⚠️ '{content}' 알림은 시각({target_time})을 이해하지 못해 예약하지 못했습니다. "
+            "\"2026-09-15 09:00\"처럼 날짜와 시각을 알려주세요."
+        )
+
+    return (
+        f"\n\n⏰ `{target_time}`에 '{content}' 알림이 예약되었습니다. "
+        f"(취소: /cancel_reminder {reminder_id})"
+    )
 
 
 async def process_text_message(update: Update, user_text: str):
@@ -240,85 +386,44 @@ async def process_text_message(update: Update, user_text: str):
     직접 쓴 문장이라 일반 메시지와 다르게 취급할 이유가 없고, 예전엔 첨부가 달렸다는
     이유만으로 핸들러 자체가 없어 통째로 사라졌다.
     """
-    chat_id = update.effective_chat.id
-    set_target_chat_id(chat_id)
+    set_target_chat_id(update.effective_chat.id)
+    today_date_str = datetime.now().strftime(DATE_FORMAT)
 
-    today_date_str = datetime.now().strftime("%Y-%m-%d")
+    # 1. 사용자 발언을 먼저 그대로 남긴다 (LLM 처리 성패와 무관하게 원문은 보존)
+    _record_message(today_date_str, "user", user_text)
 
-    # 1. Save raw chat message to Obsidian raw/ directory and DB
-    save_chat_message("user", user_text)
-    save_raw_chat_log(today_date_str, "user", user_text)
-
-    # 2. Prepare context for LLM
+    # 2. LLM에 넘길 맥락을 모아 처리
     today_facts = get_today_facts(today_date_str)
-    recent_history = get_recent_chat_logs(limit=12)
-
-    # 3. LLM Process
-    result = await process_user_message(user_text, recent_history, today_facts, today_date_str)
+    result = await process_user_message(
+        user_text,
+        get_recent_chat_logs(limit=RECENT_HISTORY_LIMIT),
+        today_facts,
+        today_date_str,
+    )
     bot_response = result.get("response_text", "감사합니다. 기록해 드릴게요!")
-    target_date = result.get("target_date", today_date_str)
-    if not is_valid_date_str(target_date):
-        logger.warning(f"[target_date invalid] LLM이 잘못된 형식의 target_date를 반환함: {target_date!r} — 오늘 날짜로 대체")
-        target_date = today_date_str
-    extracted_facts = result.get("extracted_facts", [])
-    reminder_intent = result.get("reminder_intent")
+    target_date = _resolve_target_date(result.get("target_date", today_date_str), today_date_str)
 
-    # 4. Save extracted facts to target_date
-    past_note_updated = False
-    # 리스트를 복사해서 쓴다 — 원본(today_facts)을 그대로 참조하면 아래에서
-    # append할 때 호출자가 넘긴 today_facts까지 같이 바뀌어버린다.
-    target_facts = list(get_today_facts(target_date)) if target_date != today_date_str else list(today_facts)
+    # 3. 추출된 fact를 target_date에 저장 (오늘이 아닐 수 있다 — 소급 기록)
+    is_past = target_date != today_date_str
+    known_facts = get_today_facts(target_date) if is_past else today_facts
+    saved_count = _save_new_facts(target_date, result.get("extracted_facts", []), known_facts)
 
-    for fact in extracted_facts:
-        if fact and fact not in target_facts:
-            save_today_fact(target_date, fact)
-            target_facts.append(fact)  # 같은 턴 안에서 겹치는 fact가 또 나와도 중복 저장되지 않도록 갱신
-            logger.info(f"[Fact Extracted for {target_date}]: {fact}")
-            if target_date != today_date_str:
-                past_note_updated = True
+    # 4. 과거 날짜에 새 내용이 붙었으면 그 날 일기를 다시 만든다
+    if is_past and saved_count:
+        bot_response += await _regenerate_past_note(target_date)
 
-    # Retroactive update for past date daily note if user mentioned past events
-    if past_note_updated:
-        updated_facts = get_today_facts(target_date)
-        past_chat_logs = get_today_chat_logs(target_date)
-        past_note = await generate_daily_note_markdown(target_date, updated_facts, past_chat_logs)
-        # 폴백 본문으로 기존 과거 일기를 덮어쓰지 않는다. 2026-08-24 20:30에 정확히 이
-        # 경로가 429 3연속 실패 후 폴백으로 2026-08-23.md(정상 합성본 1,999자)를 455자
-        # fact 나열로 덮어썼고, 20일 넘게 그 상태로 남아 위키까지 그걸 ingest했다.
-        if save_daily_note_if_not_downgrade(target_date, past_note) is None:
-            bot_response += (
-                f"\n\n📅 **[{target_date}]** 말씀하신 내용은 기록했지만, 일기 본문 재생성에 "
-                "실패해 기존 일기는 그대로 두었습니다. 나중에 다시 만들면 반영됩니다."
-            )
-        else:
-            bot_response += f"\n\n📅 **[{target_date} 과거 일기 업데이트]** 수집된 내용이 해당 날짜 일기에 소급 반영되었습니다."
+    # 5. 알림 예약
+    bot_response += _schedule_reminder(result.get("reminder_intent"))
 
-    # 5. Handle Reminder intent if present
-    if reminder_intent and isinstance(reminder_intent, dict):
-        t_time = reminder_intent.get("target_time")
-        c_text = reminder_intent.get("content")
-        if t_time and c_text:
-            # 예전엔 LLM이 준 시각을 그대로 저장했다. get_due_reminders가 시각을
-            # 문자열로 비교하므로 "내일 15시" 같은 값은 어떤 날짜보다도 큰 값이 되어
-            # 영원히 울리지 않았다 — "예약되었습니다"라고 답해놓고서. 이제
-            # add_reminder가 거부하고, 그 사실을 사용자에게 그대로 전한다.
-            try:
-                reminder_id = add_reminder(t_time, c_text)
-                bot_response += (
-                    f"\n\n⏰ `{t_time}`에 '{c_text}' 알림이 예약되었습니다. "
-                    f"(취소: /cancel_reminder {reminder_id})"
-                )
-            except ValueError as e:
-                logger.warning(f"[reminder_intent invalid] 알림 예약 실패: {e}")
-                bot_response += (
-                    f"\n\n⚠️ '{c_text}' 알림은 시각({t_time})을 이해하지 못해 예약하지 못했습니다. "
-                    "\"2026-09-15 09:00\"처럼 날짜와 시각을 알려주세요."
-                )
-
-    # 6. Save bot message & reply to Telegram
-    save_chat_message("bot", bot_response)
-    save_raw_chat_log(today_date_str, "bot", bot_response)
+    # 6. 봇 응답도 기록하고 전송
+    _record_message(today_date_str, "bot", bot_response)
     await reply_safely(update.message, bot_response)
+
+
+@guarded("Handle message error")
+async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await process_text_message(update, update.message.text)
+
 
 # 텔레그램 Message 객체에서 첨부 종류를 알아내기 위한 (속성, 한국어 이름) 목록.
 # 순서가 중요하다: video_note/voice는 각각 video/audio 속성과 같이 오지 않지만,
@@ -372,41 +477,23 @@ async def handle_non_text_message(update: Update, context: ContextTypes.DEFAULT_
         await process_text_message(update, caption)
         return
 
-    kind = describe_attachment(message)
     await reply_safely(
         message,
-        f"⚠️ 아직 {kind}는 읽지 못합니다. 기록하고 싶은 내용을 글로 적어주시면 담아둘게요.",
+        f"⚠️ 아직 {describe_attachment(message)}는 읽지 못합니다. "
+        "기록하고 싶은 내용을 글로 적어주시면 담아둘게요.",
         parse_mode=None,
     )
 
 
-@guarded("Unknown command error")
-async def unknown_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """
-    등록되지 않은 /명령어. 예전엔 어떤 핸들러도 매칭되지 않아 조용히 무시됐고,
-    오타 하나에 봇이 먹통이 된 것처럼 보였다. 반드시 모든 CommandHandler 뒤에
-    등록해야 한다 (PTB는 같은 group 안에서 처음 매칭된 핸들러 하나만 실행한다).
-    """
-    await reply_safely(
-        update.message,
-        "❓ 모르는 명령어입니다.\n\n"
-        "/summary — 오늘 수집된 일과 요약\n"
-        "/make_daily_note — 지금 즉시 오늘 일기 생성\n"
-        "/reminders — 예약된 알림 목록\n"
-        "/cancel_reminder <번호> — 예약된 알림 취소\n"
-        "/help — 도움말\n\n"
-        "명령어가 아니어도 그냥 편하게 말씀하시면 기록해 드립니다.",
-        parse_mode=None,
-    )
-
+# ---------------------------------------------------------------------------
+# 앱 조립
+# ---------------------------------------------------------------------------
 
 async def global_error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
     """
-    Catches exceptions that escape individual handlers/jobs (e.g. errors raised
-    inside the polling loop itself, which no per-handler try/except can reach).
-    Transient network hiccups during long-polling are already retried
-    automatically by python-telegram-bot, so they're just logged quietly here
-    instead of spamming a full traceback / Telegram notification each time.
+    개별 핸들러/job을 빠져나온 예외를 받는다 (폴링 루프 자체에서 난 에러처럼
+    핸들러의 try/except가 닿을 수 없는 것들). 폴링 중의 일시적 네트워크 문제는
+    python-telegram-bot이 알아서 재시도하므로 조용히 로그만 남긴다.
     """
     error = context.error
     if isinstance(error, (NetworkError, TimedOut)):
@@ -426,8 +513,10 @@ async def global_error_handler(update: object, context: ContextTypes.DEFAULT_TYP
     if chat_id:
         await notify_error(context.application, chat_id, f"Unhandled error: {error}")
 
+
 async def post_init(app: Application):
     init_scheduler(app)
+
 
 def build_bot_app() -> Application:
     init_db()

@@ -88,6 +88,22 @@ Things a fresh read of the individual files won't make obvious:
   still passes `parse_mode=None` (plain text) — LLM-generated markdown sent unescaped through
   Telegram's Markdown parser risks `BadRequest`, so that call site stays formatting-free on purpose;
   don't "fix" it to `Markdown` without checking with the user first.
+- **Three pieces of boilerplate now live in exactly one place each; prefer them over re-rolling.**
+  (1) `llm_engine._with_retries(label, delays, call)` runs the retry loop for all three LLM call
+  sites — it retries, logs `[<label>] (재시도 n/m, x초 후)`, sleeps via `asyncio.sleep`, and re-raises
+  the last error so each caller picks its own fallback (that's why the "gave up" log line stays at
+  the call site: the daily note's wording mentions the fallback, the others don't). Delays come from
+  `USER_FACING_RETRY_DELAYS` / `BACKGROUND_RETRY_DELAYS`, and the per-error wait is still decided by
+  `_retry_delay_for` (0 for `LLMJsonError`). (2) `database._cursor(commit=False)` is a context
+  manager doing connect → cursor → optional commit → guaranteed close; every query in that module
+  goes through it, so no function re-opens a connection or has to remember `close()` on an early
+  return. (3) `file_utils.read_text_file(path, label)` is the "read a file we don't own, warn and
+  return None if we can't" helper shared by `wiki_reader`, `obsidian_writer` and `wiki_health` —
+  callers just skip on `None`. `label` is the log prefix (`[Wiki]`, `[Daily Note]`, `[Wiki Health]`).
+- **Every Daily Notes path goes through `obsidian_writer.daily_note_path(date_str)`**, and that's
+  where the `YYYY-MM-DD` validation lives. `save_daily_note`/`read_daily_note`/
+  `save_daily_note_if_not_downgrade` all call it, so a bad LLM-supplied `target_date` can't put a
+  file outside `Daily Notes/` — a new function that builds the path by hand would lose that.
 - **Scheduler jobs send first and record second, and that order is load-bearing.** The proactive
   check-in and the reminder queue used to do `save_chat_message` → `save_raw_chat_log` →
   `bot.send_message`. `raw/` is the wiki compile's *input*, so a failed send left a bot utterance the

@@ -72,6 +72,7 @@ telegram_assistant_bot/
 │   ├── scheduler.py          # APScheduler 기반 정기 체크포인트 및 자정 일기 트리거
 │   ├── bot.py                # 텔레그램 봇 이벤트 핸들러 및 에러 처리
 │   ├── telegram_utils.py     # 긴 메시지 분할 전송 + 재시도 (bot/scheduler 공용 발신 경로)
+│   ├── file_utils.py         # 텍스트 파일 읽기 공용 헬퍼 (못 읽으면 경고 남기고 None)
 │   ├── logger.py             # 일간 회전 로깅 및 텔레그램 에러 알림 핸들러
 │   └── prompts/              # 커스터마이징 가능한 프롬프트 마크다운 디렉터리
 │       ├── persona.md        # 비서 페르소나 및 대화 원칙

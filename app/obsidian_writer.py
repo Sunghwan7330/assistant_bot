@@ -4,7 +4,10 @@ import re
 from datetime import datetime
 from typing import Any, Dict, List, NamedTuple, Optional
 from app.config import OBSIDIAN_VAULT_PATH
+from app.file_utils import read_text_file
 from app.logger import logger
+
+DAILY_NOTES_DIRNAME = "Daily Notes"
 
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
@@ -35,46 +38,49 @@ def is_valid_date_str(date_str: str) -> bool:
 
 def save_raw_chat_log(date_str: str, sender: str, text: str) -> None:
     """
-    Appends raw conversation messages to Vault/raw/YYYY-MM-DD.md in real-time.
+    대화 원문을 Vault/raw/YYYY-MM-DD.md에 실시간으로 덧붙인다.
+    append만 한다 — 이 파일은 별도 LLM Wiki 프로젝트의 compile 입력이라 이미 쓴 줄을
+    고치거나 지우지 않는 게 전제다.
     """
     raw_dir = os.path.join(OBSIDIAN_VAULT_PATH, "raw")
     os.makedirs(raw_dir, exist_ok=True)
-    
     file_path = os.path.join(raw_dir, f"{date_str}.md")
-    time_str = datetime.now().strftime("%H:%M:%S")
-    
-    # Write header if new file
+
     is_new = not os.path.exists(file_path)
+    time_str = datetime.now().strftime("%H:%M:%S")
     with open(file_path, "a", encoding="utf-8") as f:
         if is_new:
             f.write(f"# {date_str} Raw Conversation Log\n\n")
         f.write(f"[{time_str}] [{sender.upper()}] {text}\n\n")
 
-def save_daily_note(date_str: str, markdown_content: str) -> str:
+
+def daily_note_path(date_str: str) -> str:
     """
-    Saves the generated markdown string to Vault/Daily Notes/YYYY-MM-DD.md.
-    date_str는 파일 경로에 그대로 쓰이므로 read_daily_note와 동일하게 형식을
-    검증한다 — bot.py의 소급 일기 갱신 경로는 LLM이 만들어낸 target_date를
-    그대로 넘기므로, 여기서 막지 않으면 Daily Notes 밖에 파일이 쓰일 수 있다.
+    Daily Notes/{date_str}.md의 절대경로. 파일이 없어도 경로는 돌려준다.
+
+    날짜 형식을 여기서 검증한다 — 이 경로를 쓰는 모든 함수(저장/읽기/덮어쓰기 판단)가
+    반드시 이 함수를 거치므로, LLM이 만들어낸 target_date가 "Daily Notes" 밖으로
+    파일을 쓰게 만드는 일은 여기 한 곳만 막으면 된다.
     """
     if not is_valid_date_str(date_str):
         raise ValueError(f"날짜 형식이 올바르지 않습니다 (YYYY-MM-DD 필요): {date_str}")
+    return os.path.join(OBSIDIAN_VAULT_PATH, DAILY_NOTES_DIRNAME, f"{date_str}.md")
 
-    daily_notes_dir = os.path.join(OBSIDIAN_VAULT_PATH, "Daily Notes")
-    os.makedirs(daily_notes_dir, exist_ok=True)
-    
-    file_path = os.path.join(daily_notes_dir, f"{date_str}.md")
+
+def save_daily_note(date_str: str, markdown_content: str) -> str:
+    """
+    합성된 마크다운을 Vault/Daily Notes/YYYY-MM-DD.md에 (덮어)쓰고 경로를 돌려준다.
+
+    조건 없이 쓰는 원시 함수다. 기존 일기를 덮어쓸 수 있는 경로에서는 직접 부르지
+    말고 save_daily_note_if_not_downgrade를 쓸 것.
+    """
+    file_path = daily_note_path(date_str)
+    os.makedirs(os.path.dirname(file_path), exist_ok=True)
+
     with open(file_path, "w", encoding="utf-8") as f:
         f.write(markdown_content)
 
     return file_path
-
-
-def daily_note_path(date_str: str) -> str:
-    """Daily Notes/{date_str}.md의 절대경로. 파일이 없어도 경로는 돌려준다."""
-    if not is_valid_date_str(date_str):
-        raise ValueError(f"날짜 형식이 올바르지 않습니다 (YYYY-MM-DD 필요): {date_str}")
-    return os.path.join(OBSIDIAN_VAULT_PATH, "Daily Notes", f"{date_str}.md")
 
 
 def save_daily_note_if_not_downgrade(date_str: str, note: DailyNote) -> Optional[str]:
@@ -111,14 +117,7 @@ def read_daily_note(date_str: str) -> Optional[str]:
     차원에서도 바로 거부). 파일이 없으면 None — "그 날짜엔 일기가 없다"와
     "형식이 잘못됐다"를 호출자가 구분할 수 있게 예외 대신 None을 쓴다.
     """
-    if not is_valid_date_str(date_str):
-        raise ValueError(f"날짜 형식이 올바르지 않습니다 (YYYY-MM-DD 필요): {date_str}")
-
-    file_path = os.path.join(OBSIDIAN_VAULT_PATH, "Daily Notes", f"{date_str}.md")
-    if not os.path.exists(file_path):
-        return None
-    with open(file_path, "r", encoding="utf-8") as f:
-        return f.read()
+    return read_text_file(daily_note_path(date_str), "[Daily Note]")
 
 
 def search_daily_notes(
@@ -144,7 +143,7 @@ def search_daily_notes(
     if not needle:
         return []
 
-    daily_notes_dir = os.path.join(OBSIDIAN_VAULT_PATH, "Daily Notes")
+    daily_notes_dir = os.path.join(OBSIDIAN_VAULT_PATH, DAILY_NOTES_DIRNAME)
     if not os.path.isdir(daily_notes_dir):
         return []
 
@@ -153,12 +152,10 @@ def search_daily_notes(
         date_str = os.path.basename(path)[:-3]
         if not is_valid_date_str(date_str):
             continue
-        try:
-            with open(path, "r", encoding="utf-8") as f:
-                lines = f.read().splitlines()
-        except OSError as e:
-            logger.warning(f"[Daily Note] {path} 읽기 실패: {e}")
+        content = read_text_file(path, "[Daily Note]")
+        if content is None:
             continue
+        lines = content.splitlines()
 
         note_hits = 0
         for line in lines:

@@ -13,7 +13,10 @@ import os
 from typing import Any, Dict, List, Optional
 
 from app.config import WIKI_DIR
-from app.logger import logger
+from app.file_utils import read_text_file
+
+# 위키 파일을 못 읽었을 때 로그에 붙는 접두어.
+_LOG = "[Wiki]"
 
 DEFAULT_WIKI_PROFILE = "(위키 프로필이 아직 없습니다. wiki/나.md가 생성되면 자동으로 반영됩니다.)"
 DEFAULT_SCHEDULE_CONTEXT = "(등록된 일정/기념일이 없습니다.)"
@@ -38,15 +41,8 @@ def get_wiki_profile() -> str:
     wiki/나.md ("살아있는 자기 프로필")를 그대로 반환한다. prompts/user_profile.md를
     대체하는 자리 — 정적 템플릿 대신 위키가 계속 갱신하는 실제 프로필을 쓴다.
     """
-    path = os.path.join(WIKI_DIR, "나.md")
-    if not os.path.exists(path):
-        return DEFAULT_WIKI_PROFILE
-    try:
-        with open(path, "r", encoding="utf-8") as f:
-            return f.read().strip()
-    except OSError as e:
-        logger.warning(f"[Wiki] 나.md 읽기 실패: {e}")
-        return DEFAULT_WIKI_PROFILE
+    content = read_text_file(os.path.join(WIKI_DIR, "나.md"), _LOG)
+    return content.strip() if content else DEFAULT_WIKI_PROFILE
 
 
 def get_schedule_context() -> str:
@@ -67,15 +63,10 @@ def get_schedule_context() -> str:
         filename = os.path.basename(path)
         if filename in _EXCLUDED_FILENAMES:
             continue
-        label = filename[:-3]  # ".md" 제거
-        try:
-            with open(path, "r", encoding="utf-8") as f:
-                content = f.read().strip()
-        except OSError as e:
-            logger.warning(f"[Wiki] {path} 읽기 실패: {e}")
-            continue
-        if content:
-            sections.append(f"### {label}\n{content}")
+        content = read_text_file(path, _LOG)
+        if content and content.strip():
+            label = filename[:-3]  # ".md" 제거
+            sections.append(f"### {label}\n{content.strip()}")
 
     return "\n\n".join(sections) if sections else DEFAULT_SCHEDULE_CONTEXT
 
@@ -92,14 +83,7 @@ def read_wiki_page(relative_path: str) -> Optional[str]:
     if os.path.commonpath([candidate, wiki_root]) != wiki_root:
         raise ValueError(f"wiki 폴더 밖의 경로는 읽을 수 없습니다: {relative_path}")
 
-    if not os.path.isfile(candidate):
-        return None
-    try:
-        with open(candidate, "r", encoding="utf-8") as f:
-            return f.read()
-    except OSError as e:
-        logger.warning(f"[Wiki] {candidate} 읽기 실패: {e}")
-        return None
+    return read_text_file(candidate, _LOG)
 
 
 def search_wiki(query: str, max_pages: int = 10, max_chars_per_page: int = 800) -> List[Dict[str, Any]]:
@@ -127,13 +111,10 @@ def search_wiki(query: str, max_pages: int = 10, max_chars_per_page: int = 800) 
 
     results = []
     for title, path in matched_paths[:max_pages]:
-        try:
-            with open(path, "r", encoding="utf-8") as f:
-                content = f.read().strip()
-        except OSError as e:
-            logger.warning(f"[Wiki] {path} 읽기 실패: {e}")
+        content = read_text_file(path, _LOG)
+        if content is None:
             continue
-        results.append({"title": title, "content": content[:max_chars_per_page]})
+        results.append({"title": title, "content": content.strip()[:max_chars_per_page]})
 
     return results
 
@@ -232,12 +213,10 @@ def search_wiki_content(
     for path in sorted(glob.glob(os.path.join(WIKI_DIR, "**", "*.md"), recursive=True)):
         if os.path.basename(path) in _CONTENT_SEARCH_EXCLUDED:
             continue
-        try:
-            with open(path, "r", encoding="utf-8") as f:
-                lines = f.read().splitlines()
-        except OSError as e:
-            logger.warning(f"[Wiki] {path} 읽기 실패: {e}")
+        content = read_text_file(path, _LOG)
+        if content is None:
             continue
+        lines = content.splitlines()
 
         rel_path = os.path.relpath(path, WIKI_DIR)
         page_hits = 0

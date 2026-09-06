@@ -1,7 +1,18 @@
+"""
+LLM 호출부. 프롬프트를 조립해서 provider에 넘기고, 돌아온 텍스트를 이 봇이 쓰는
+형태(dict / DailyNote)로 바꿔주는 세 함수가 전부다:
+
+  - process_user_message        : 사용자 메시지 한 건 처리 (tool-use 포함)
+  - evaluate_proactive_checkin  : 먼저 말을 걸지 말지 판단
+  - generate_daily_note_markdown: 하루치 일기 합성
+
+어느 프로바이더(Gemini/Claude)가 붙어 있는지는 여기서 몰라도 된다 —
+llm_providers.get_provider()가 골라준 객체의 공통 인터페이스만 쓴다.
+"""
 import asyncio
 import json
 from datetime import datetime
-from typing import Dict, Any, List
+from typing import Any, Awaitable, Callable, Dict, List, Sequence, TypeVar
 
 from app.config import get_prompt
 from app.logger import logger
@@ -12,15 +23,37 @@ from app.bot_tools import TOOL_SPECS, execute_tool
 
 provider = get_provider()
 
-def clean_json_text(raw_text: str) -> str:
-    text = raw_text.strip()
-    if text.startswith("```json"):
-        text = text[7:]
+T = TypeVar("T")
+
+WEEKDAY_NAMES = ["월요일", "화요일", "수요일", "목요일", "금요일", "토요일", "일요일"]
+
+# 재시도 간격(초). 시도 횟수는 len(delays) + 1이다.
+# 사용자가 실시간으로 답을 기다리는 경로라 짧게 한 번만 — 503 한 번에 바로 "오류
+# 발생" 폴백으로 가던 것은 막되, 너무 오래 세워두지는 않는다.
+USER_FACING_RETRY_DELAYS = (3,)
+# 아무도 기다리지 않는 백그라운드 경로(스케줄 job)라 여유 있게 두 번 더 시도한다.
+BACKGROUND_RETRY_DELAYS = (5, 15)
+
+
+# --------------------------------------------------------------------------
+# LLM 응답 텍스트 다루기
+# --------------------------------------------------------------------------
+
+def _strip_code_fence(text: str, language: str) -> str:
+    """```json / ```markdown 같은 코드펜스를 벗겨낸다. 프로바이더 양쪽 다 프롬프트로
+    "JSON만 내놔"라고 지시할 뿐 강제 모드를 쓰지 않아서, 펜스가 붙어 오는 일이 잦다."""
+    text = text.strip()
+    if text.startswith(f"```{language}"):
+        text = text[3 + len(language):]
     elif text.startswith("```"):
         text = text[3:]
     if text.endswith("```"):
         text = text[:-3]
     return text.strip()
+
+
+def clean_json_text(raw_text: str) -> str:
+    return _strip_code_fence(raw_text, "json")
 
 
 class LLMJsonError(ValueError):
@@ -67,6 +100,10 @@ def parse_llm_json(raw_text: str) -> Dict[str, Any]:
         raise LLMJsonError(f"{e} / 원문 앞부분: {text[:200]!r}") from e
 
 
+# --------------------------------------------------------------------------
+# 재시도
+# --------------------------------------------------------------------------
+
 def _retry_delay_for(error: Exception, default_delay: float) -> float:
     """
     재시도 전에 얼마나 기다릴지. 백오프는 "서버가 잠깐 과부하"(503 등)일 때나 의미가
@@ -77,11 +114,82 @@ def _retry_delay_for(error: Exception, default_delay: float) -> float:
     return 0 if isinstance(error, LLMJsonError) else default_delay
 
 
+async def _with_retries(
+    label: str,
+    retry_delays: Sequence[float],
+    call: Callable[[], Awaitable[T]],
+) -> T:
+    """
+    call()을 최대 len(retry_delays)+1회 시도하고, 끝내 실패하면 마지막 예외를 그대로
+    올린다 (폴백을 무엇으로 할지는 호출부마다 다르므로 여기서 정하지 않는다).
+
+    세 LLM 함수가 이 루프를 각자 복붙하고 있었다. 대기는 반드시 asyncio.sleep이어야
+    한다 — 예전의 time.sleep은 봇의 유일한 이벤트 루프를 최대 20초간 통째로 멈춰
+    세워서, 재시도 도중엔 다른 메시지도 스케줄 job도 전부 밀렸다.
+    """
+    last_error: Exception = RuntimeError(f"{label}: 시도조차 하지 못했습니다")
+    for attempt in range(len(retry_delays) + 1):
+        try:
+            return await call()
+        except Exception as e:
+            last_error = e
+            if attempt < len(retry_delays):
+                delay = _retry_delay_for(e, retry_delays[attempt])
+                logger.warning(f"[{label}] (재시도 {attempt + 1}/{len(retry_delays)}, {delay}초 후): {e}")
+                if delay:
+                    await asyncio.sleep(delay)
+    raise last_error
+
+
+# --------------------------------------------------------------------------
+# 프롬프트 조립
+# --------------------------------------------------------------------------
+
 def render_template(template_str: str, **kwargs) -> str:
+    """prompts/*.md의 {placeholder}를 값으로 치환한다. Jinja가 아니라 단순
+    문자열 치환이다 — 조건문도 이스케이프도 없다."""
     res = template_str
     for key, value in kwargs.items():
         res = res.replace(f"{{{key}}}", str(value))
     return res
+
+
+def _format_facts(today_facts: List[str], empty_label: str) -> str:
+    return "\n".join(f"- {f}" for f in today_facts) if today_facts else empty_label
+
+
+def _format_recent_history(chat_history: List[Dict[str, Any]], limit: int = 6) -> str:
+    return "\n".join(f"{h['sender']}: {h['message_text']}" for h in chat_history[-limit:])
+
+
+def _format_full_history(chat_history: List[Dict[str, Any]]) -> str:
+    return "\n".join(f"[{h['timestamp']}] {h['sender']}: {h['message_text']}" for h in chat_history)
+
+
+def _format_wiki_context(user_text: str) -> str:
+    """사용자 메시지에 이름이 등장하는 위키 페이지들을 프롬프트에 끼워 넣을 형태로."""
+    wiki_matches = search_wiki(user_text)
+    if not wiki_matches:
+        return ""
+    return "\n[관련 위키 페이지]:\n" + "\n".join(
+        f"### {m['title']}\n{m['content']}" for m in wiki_matches
+    )
+
+
+# --------------------------------------------------------------------------
+# 1. 사용자 메시지 처리
+# --------------------------------------------------------------------------
+
+def _process_message_fallback(date_str: str, response_text: str) -> Dict[str, Any]:
+    """LLM을 못 쓰는 상황에서도 호출부(bot.process_text_message)가 기대하는 키는
+    전부 채워서 돌려준다 — 키가 빠지면 응답 전송 자체가 KeyError로 죽는다."""
+    return {
+        "response_text": response_text,
+        "target_date": date_str,
+        "extracted_facts": [],
+        "reminder_intent": None,
+    }
+
 
 async def process_user_message(
     user_text: str,
@@ -90,77 +198,49 @@ async def process_user_message(
     date_str: str
 ) -> Dict[str, Any]:
     """
-    Processes user incoming message using prompt templates, extracts facts and target date.
-    async인 이유: generate_daily_note_markdown과 동일 — 동기 SDK 호출을 asyncio.to_thread로
-    돌려서 재시도 대기 중에도 이벤트 루프(호출자인 bot.py:handle_message)가 막히지 않게
-    한다. 다만 여기는 사용자가 실시간으로 답을 기다리는 경로라 재시도는 1회만, 3초 후로
-    짧게 둔다 — 503 한 번에 바로 "오류 발생" 폴백으로 가던 것을 완화하되, 사용자를
-    너무 오래 기다리게 하지는 않는다.
+    사용자 메시지 한 건을 처리해서 응답/대상 날짜/추출된 fact/알림 의도를 받아온다.
+
+    async인 이유: 동기 SDK 호출을 asyncio.to_thread로 돌려서 호출·재시도 대기 중에도
+    이벤트 루프(호출자인 bot.py:handle_message)가 막히지 않게 한다.
     """
     if not provider.available:
-        return {
-            "response_text": "LLM API 키가 설정되지 않았습니다. .env 파일을 확인해 주세요.",
-            "target_date": date_str,
-            "extracted_facts": [],
-            "reminder_intent": None
-        }
-
-    # Load prompt templates
-    persona = get_prompt("persona")
-    template = get_prompt("process_message")
-
-    wiki_matches = search_wiki(user_text)
-    wiki_context = ""
-    if wiki_matches:
-        wiki_context = "\n[관련 위키 페이지]:\n" + "\n".join(
-            f"### {m['title']}\n{m['content']}" for m in wiki_matches
+        return _process_message_fallback(
+            date_str, "LLM API 키가 설정되지 않았습니다. .env 파일을 확인해 주세요."
         )
 
-    facts_summary = "\n".join([f"- {f}" for f in today_facts]) if today_facts else "없음"
-    recent_history_str = "\n".join([f"{h['sender']}: {h['message_text']}" for h in chat_history[-6:]])
-
     now = datetime.now()
-    weekdays = ["월요일", "화요일", "수요일", "목요일", "금요일", "토요일", "일요일"]
-    weekday_str = weekdays[now.weekday()]
-
-    prompt = f"{persona}\n\n" + render_template(
-        template,
+    prompt = f"{get_prompt('persona')}\n\n" + render_template(
+        get_prompt("process_message"),
         wiki_profile=get_wiki_profile(),
         current_time=now.strftime("%Y-%m-%d %H:%M:%S"),
         current_date=date_str,
-        weekday=weekday_str,
-        facts_summary=facts_summary,
-        recent_history=recent_history_str,
+        weekday=WEEKDAY_NAMES[now.weekday()],
+        facts_summary=_format_facts(today_facts, "없음"),
+        recent_history=_format_recent_history(chat_history),
         user_text=user_text,
-        wiki_context=wiki_context
+        wiki_context=_format_wiki_context(user_text),
     )
 
-    retry_delays = [3]  # 초 단위. 총 2회 시도. 사용자가 기다리는 경로라 짧게.
-    last_error = None
-    for attempt in range(len(retry_delays) + 1):
-        try:
-            response_text = await asyncio.to_thread(
-                provider.generate_with_tools, prompt, tools=TOOL_SPECS, tool_executor=execute_tool
-            )
-            res_json = parse_llm_json(response_text)
-            if "target_date" not in res_json or not res_json["target_date"]:
-                res_json["target_date"] = date_str
-            return res_json
-        except Exception as e:
-            last_error = e
-            if attempt < len(retry_delays):
-                delay = _retry_delay_for(e, retry_delays[attempt])
-                logger.warning(f"[LLM Error in process_user_message] (재시도 {attempt + 1}/{len(retry_delays)}, {delay}초 후): {e}")
-                if delay:
-                    await asyncio.sleep(delay)
+    async def attempt() -> Dict[str, Any]:
+        response_text = await asyncio.to_thread(
+            provider.generate_with_tools, prompt, tools=TOOL_SPECS, tool_executor=execute_tool
+        )
+        return parse_llm_json(response_text)
 
-    logger.error(f"[LLM Error in process_user_message]: 재시도 모두 실패: {last_error}")
-    return {
-        "response_text": "죄송합니다, 대화 처리 중 오류가 발생했습니다.",
-        "target_date": date_str,
-        "extracted_facts": [],
-        "reminder_intent": None
-    }
+    try:
+        result = await _with_retries("LLM Error in process_user_message", USER_FACING_RETRY_DELAYS, attempt)
+    except Exception as e:
+        logger.error(f"[LLM Error in process_user_message]: 재시도 모두 실패: {e}")
+        return _process_message_fallback(date_str, "죄송합니다, 대화 처리 중 오류가 발생했습니다.")
+
+    if not result.get("target_date"):
+        result["target_date"] = date_str
+    return result
+
+
+# --------------------------------------------------------------------------
+# 2. 능동형 체크인 판단
+# --------------------------------------------------------------------------
 
 async def evaluate_proactive_checkin(
     checkin_topic: str,
@@ -168,47 +248,37 @@ async def evaluate_proactive_checkin(
     chat_history: List[Dict[str, Any]]
 ) -> Dict[str, Any]:
     """
-    Evaluates whether a proactive message should be sent for a scheduled checkpoint.
-    async인 이유: process_user_message와 동일하게 asyncio.to_thread + asyncio.sleep으로
-    이벤트 루프를 막지 않으면서 재시도한다. 사용자가 실시간으로 기다리는 경로가 아니라
-    generate_daily_note_markdown과 같은 여유 있는 백오프(5초/15초, 총 3회)를 쓴다.
+    정해진 시각에 먼저 말을 걸지(should_send), 건다면 뭐라고 할지(message_to_send)를
+    LLM이 판단한다. 실패하면 이번 체크인은 그냥 건너뛴다 — 기다리는 사람이 없으므로
+    조용히 넘어가는 게 맞다.
     """
     if not provider.available:
         return {"should_send": False, "message_to_send": ""}
 
-    persona = get_prompt("persona")
-    template = get_prompt("proactive_checkin")
-
-    facts_summary = "\n".join([f"- {f}" for f in today_facts]) if today_facts else "없음"
-    recent_history_str = "\n".join([f"{h['sender']}: {h['message_text']}" for h in chat_history[-6:]])
-    current_time_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-
-    prompt = f"{persona}\n\n" + render_template(
-        template,
+    prompt = f"{get_prompt('persona')}\n\n" + render_template(
+        get_prompt("proactive_checkin"),
         wiki_profile=get_wiki_profile(),
-        current_time=current_time_str,
+        current_time=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         checkin_topic=checkin_topic,
-        facts_summary=facts_summary,
-        recent_history=recent_history_str,
-        schedule_context=get_schedule_context()
+        facts_summary=_format_facts(today_facts, "없음"),
+        recent_history=_format_recent_history(chat_history),
+        schedule_context=get_schedule_context(),
     )
 
-    retry_delays = [5, 15]  # 초 단위. 총 3회 시도. daily_note와 동일 패턴.
-    last_error = None
-    for attempt in range(len(retry_delays) + 1):
-        try:
-            response_text = await asyncio.to_thread(provider.generate_text, prompt, json_mode=True)
-            return parse_llm_json(response_text)
-        except Exception as e:
-            last_error = e
-            if attempt < len(retry_delays):
-                delay = _retry_delay_for(e, retry_delays[attempt])
-                logger.warning(f"[Proactive Checkin LLM Error] (재시도 {attempt + 1}/{len(retry_delays)}, {delay}초 후): {e}")
-                if delay:
-                    await asyncio.sleep(delay)
+    async def attempt() -> Dict[str, Any]:
+        response_text = await asyncio.to_thread(provider.generate_text, prompt, json_mode=True)
+        return parse_llm_json(response_text)
 
-    logger.error(f"[Proactive Checkin LLM Error]: 재시도 모두 실패: {last_error}")
-    return {"should_send": False, "message_to_send": ""}
+    try:
+        return await _with_retries("Proactive Checkin LLM Error", BACKGROUND_RETRY_DELAYS, attempt)
+    except Exception as e:
+        logger.error(f"[Proactive Checkin LLM Error]: 재시도 모두 실패: {e}")
+        return {"should_send": False, "message_to_send": ""}
+
+
+# --------------------------------------------------------------------------
+# 3. 일기 합성
+# --------------------------------------------------------------------------
 
 def _daily_note_fallback(date_str: str, today_facts: List[str]) -> DailyNote:
     """
@@ -216,7 +286,7 @@ def _daily_note_fallback(date_str: str, today_facts: List[str]) -> DailyNote:
     이미 제대로 된 일기가 있는 자리를 덮어쓰면 파괴다 — 그래서 is_fallback=True를
     달아 보내고, 저장 여부는 save_daily_note_if_not_downgrade가 판단한다.
     """
-    body = "\n".join([f"- {f}" for f in today_facts])
+    body = "\n".join(f"- {f}" for f in today_facts)
     return DailyNote(f"# {date_str} 일과 기록\n\n## 수집된 정보\n{body}", is_fallback=True)
 
 
@@ -226,53 +296,33 @@ async def generate_daily_note_markdown(
     chat_history: List[Dict[str, Any]]
 ) -> DailyNote:
     """
-    Synthesizes a structured Obsidian Daily Note in Markdown using prompts/daily_note.md.
+    prompts/daily_note.md에 따라 하루치 옵시디언 일기를 합성한다.
 
     본문만이 아니라 DailyNote(markdown, is_fallback)를 돌려준다 — 호출부가 "재시도를
     다 쓰고 맨몸 fact 나열로 떨어졌다"를 구분할 수 있어야 하기 때문이다. 구분이
     없던 시절, 소급 일기 갱신이 폴백으로 멀쩡한 과거 일기를 덮어써서 실제로 하나가
     날아갔다 (obsidian_writer.save_daily_note_if_not_downgrade 참고).
-    async인 이유: 재시도 대기(time.sleep)가 봇의 유일한 asyncio 이벤트 루프를 최대
-    20초간 통째로 멈춰 세우던 문제 때문 — asyncio.sleep으로 바꾸고, 동기 SDK 호출인
-    provider.generate_text() 자체도 asyncio.to_thread로 별도 스레드에 위임해 호출자
-    (bot.py/scheduler.py, 둘 다 이미 async 함수)가 await하는 동안 루프가 막히지 않게 한다.
     """
     if not provider.available:
         return _daily_note_fallback(date_str, today_facts)
 
-    template = get_prompt("daily_note")
-
-    facts_summary = "\n".join([f"- {f}" for f in today_facts]) if today_facts else "수집된 정보 없음"
-    full_chat_str = "\n".join([f"[{h['timestamp']}] {h['sender']}: {h['message_text']}" for h in chat_history])
-
     prompt = render_template(
-        template,
+        get_prompt("daily_note"),
         date_str=date_str,
         wiki_profile=get_wiki_profile(),
-        facts_summary=facts_summary,
-        full_chat_str=full_chat_str
+        facts_summary=_format_facts(today_facts, "수집된 정보 없음"),
+        full_chat_str=_format_full_history(chat_history),
     )
+
+    async def attempt() -> DailyNote:
+        text = await asyncio.to_thread(provider.generate_text, prompt)
+        return DailyNote(_strip_code_fence(text, "markdown"), is_fallback=False)
 
     # 자정 job의 산출물(그 날의 실제 일기)이라 폴백(단순 fact 나열)으로 바로 넘어가기
     # 전에 일시적 과부하(503 등)는 몇 번 재시도한다. 실제로 이틀 연속 자정 정각에
     # 503으로 폴백된 사례가 있었음.
-    retry_delays = [5, 15]  # 초 단위. 총 3회 시도.
-    last_error = None
-    for attempt in range(len(retry_delays) + 1):
-        try:
-            text = (await asyncio.to_thread(provider.generate_text, prompt)).strip()
-            if text.startswith("```markdown"):
-                text = text[11:]
-            elif text.startswith("```"):
-                text = text[3:]
-            if text.endswith("```"):
-                text = text[:-3]
-            return DailyNote(text.strip(), is_fallback=False)
-        except Exception as e:
-            last_error = e
-            if attempt < len(retry_delays):
-                logger.warning(f"[Daily Note LLM Error] (재시도 {attempt + 1}/{len(retry_delays)}, {retry_delays[attempt]}초 후): {e}")
-                await asyncio.sleep(retry_delays[attempt])
-
-    logger.error(f"[Daily Note LLM Error]: 재시도 모두 실패, 폴백 사용. 마지막 에러: {last_error}")
-    return _daily_note_fallback(date_str, today_facts)
+    try:
+        return await _with_retries("Daily Note LLM Error", BACKGROUND_RETRY_DELAYS, attempt)
+    except Exception as e:
+        logger.error(f"[Daily Note LLM Error]: 재시도 모두 실패, 폴백 사용. 마지막 에러: {e}")
+        return _daily_note_fallback(date_str, today_facts)
