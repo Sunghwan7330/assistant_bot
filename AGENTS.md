@@ -256,6 +256,17 @@ Things a fresh read of the individual files won't make obvious:
   long are append-ordered chronicles (`index.md`'s 현황 is a single ~5,000-char line), so the tail is
   the recent end — searching `드라마` used to surface only "9/7 시청 중(6화)" while the 9/9 완결 sat
   further along the same line.
+- **The check-in times in `CHECKIN_SCHEDULES` were fitted to when the user actually replies, not
+  to when it seems polite to ask**, and `llm_engine._missing_coverage` is what keeps a check-in from
+  being generic filler. Measured over 2026-08~09: replies within 60 min were 18/25 (morning) and
+  17/28 (lunch) but only 9/23 for the old 18:30 evening slot, whose median reply lag was 93 minutes —
+  evening content actually arrived 20:00–22:00, so that slot moved to 20:30. The 22:30 slot carries
+  the topic string `"하루 마무리 회고"`, which `app/prompts/proactive_checkin.md` branches on to allow
+  exactly one reflective question (the rest of the persona forbids questions); changing that string
+  silently turns the branch off. `_missing_coverage(today_facts, now)` names the day's still-empty
+  topics into `{missing_topics}` so the model picks one to mention instead of repeating a generic
+  invitation — each entry is gated on an hour, because saying "no dinner logged" at 09:00 is both
+  obvious and the forbidden "asking about a future plan".
 - **Prompts are data, not code.** `app/prompts/*.md` are loaded at runtime (`config.get_prompt`) and
   filled in with a trivial `{placeholder}` string-replace (`llm_engine.render_template` — not
   Jinja, no escaping, no conditionals). To change bot behavior/tone/output format, edit the `.md`

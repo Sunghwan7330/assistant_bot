@@ -29,12 +29,18 @@ NOTIFY_ERRORS_TO_TELEGRAM = os.getenv("NOTIFY_ERRORS_TO_TELEGRAM", "false").lowe
 
 PROMPTS_DIR = Path(__file__).resolve().parent / "prompts"
 
-# Proactive Check-in schedule times (Cron format: hour, minute)
+# 능동형 체크인 시각 (cron: hour, minute).
+# 시각은 "봇이 묻기 좋은 때"가 아니라 "사용자가 실제로 답하는 때"에 맞춘다. 2026-08~09
+# 로그 기준 체크인 후 60분 내 응답은 아침 18/25·점심 17/28로 준수했는데 저녁(18:30)만
+# 9/23에 중앙 지연 93분이었다 — 그 시각엔 아직 퇴근 중이라 "나중에"가 되고, 정작 저녁
+# 이야기는 20~22시에 몰려서 들어왔다. 그래서 저녁 체크인을 20:30으로 옮겼다.
+# 밤 체크인은 "하루 마무리 회고"라는 주제 문자열로 prompts/proactive_checkin.md의
+# 전용 분기를 켠다 — 나머지 셋과 달리 질문 하나(기억에 남는 일/기분)를 허용한다.
 CHECKIN_SCHEDULES = [
     {"name": "morning_checkin", "hour": 9, "minute": 0, "topic": "출근 및 하루 시작 레포트"},
     {"name": "lunch_checkin", "hour": 12, "minute": 30, "topic": "점심 식사 메뉴 확인"},
-    {"name": "evening_checkin", "hour": 18, "minute": 30, "topic": "퇴근 및 저녁 일정 확인"},
-    {"name": "night_checkin", "hour": 22, "minute": 30, "topic": "하루 마무리 체크"},
+    {"name": "evening_checkin", "hour": 20, "minute": 30, "topic": "퇴근 후 저녁 일정 확인"},
+    {"name": "night_checkin", "hour": 22, "minute": 30, "topic": "하루 마무리 회고"},
 ]
 
 # 위키 갱신 상태 점검 시각. 볼트 cron(02:00)이 끝난 뒤여야 한다.
