@@ -27,6 +27,21 @@ T = TypeVar("T")
 
 WEEKDAY_NAMES = ["월요일", "화요일", "수요일", "목요일", "금요일", "토요일", "일요일"]
 
+# 능동형 체크인이 "오늘 아직 비어 있는 칸"을 알고 말을 걸 수 있게 하는 목록.
+# (표시 이름, 이 시각 이후부터 물을 수 있음, 이미 기록됐는지 판정할 키워드)
+# 일부러 짧게 유지한다 — 체크리스트를 다 채우는 게 목적이 아니라, 말을 건다면
+# 무엇을 짚을지 하나 고르라고 힌트를 주는 것뿐이다.
+CHECKIN_COVERAGE = (
+    ("기상·아침", 9, ("기상", "일어", "아침", "출근")),
+    ("점심", 13, ("점심",)),
+    ("운동", 20, ("운동", "헬스", "등산", "산책", "러닝", "홈트", "치닝", "데드리프트", "자전거", "스트레칭")),
+    ("저녁 식사", 20, ("저녁", "야식", "회식", "술")),
+    ("오늘의 기분·소감", 20, ("기분", "즐거", "힘들", "피곤", "아쉬", "뿌듯", "스트레스", "행복",
+                              "우울", "짜증", "만족", "설레", "불안", "보람", "개운", "지침",
+                              "좋았", "재밌", "재미", "홀가분", "후련")),
+)
+NO_MISSING_TOPICS = "없음 (지금까지 들어온 기록으로 충분합니다)"
+
 # 재시도 간격(초). 시도 횟수는 len(delays) + 1이다.
 # 사용자가 실시간으로 답을 기다리는 경로라 짧게 한 번만 — 503 한 번에 바로 "오류
 # 발생" 폴백으로 가던 것은 막되, 너무 오래 세워두지는 않는다.
@@ -166,6 +181,30 @@ def _format_full_history(chat_history: List[Dict[str, Any]]) -> str:
     return "\n".join(f"[{h['timestamp']}] {h['sender']}: {h['message_text']}" for h in chat_history)
 
 
+def _weekday_of(date_str: str) -> str:
+    """YYYY-MM-DD의 요일. 일기는 '오늘'이 아니라 지정된 날짜를 쓰므로 now()가 아니라 이걸 쓴다."""
+    try:
+        return WEEKDAY_NAMES[datetime.strptime(date_str, "%Y-%m-%d").weekday()]
+    except ValueError:
+        return ""
+
+
+def _missing_coverage(today_facts: List[str], now: datetime) -> str:
+    """
+    오늘 기록에서 아직 비어 있는 항목을 이름으로 나열한다. 체크인이 "뭐라도 말 걸기"가 아니라
+    "비어 있는 칸 하나를 짚기"를 할 수 있게 하는 힌트다.
+
+    시각 게이트가 있는 이유: 아침 9시에 "저녁 식사 기록이 없다"고 알려봐야 당연한 소리이고,
+    그걸 근거로 말을 걸면 금지된 '미래 일정 사전 질문'이 되어버린다.
+    """
+    joined = " ".join(today_facts)
+    missing = [
+        name for name, after_hour, keywords in CHECKIN_COVERAGE
+        if now.hour >= after_hour and not any(k in joined for k in keywords)
+    ]
+    return ", ".join(missing) if missing else NO_MISSING_TOPICS
+
+
 def _format_wiki_context(user_text: str) -> str:
     """사용자 메시지에 이름이 등장하는 위키 페이지들을 프롬프트에 끼워 넣을 형태로."""
     wiki_matches = search_wiki(user_text)
@@ -263,6 +302,7 @@ async def evaluate_proactive_checkin(
         facts_summary=_format_facts(today_facts, "없음"),
         recent_history=_format_recent_history(chat_history),
         schedule_context=get_schedule_context(),
+        missing_topics=_missing_coverage(today_facts, datetime.now()),
     )
 
     async def attempt() -> Dict[str, Any]:
@@ -309,6 +349,7 @@ async def generate_daily_note_markdown(
     prompt = render_template(
         get_prompt("daily_note"),
         date_str=date_str,
+        weekday=_weekday_of(date_str),
         wiki_profile=get_wiki_profile(),
         facts_summary=_format_facts(today_facts, "수집된 정보 없음"),
         full_chat_str=_format_full_history(chat_history),

@@ -1,4 +1,5 @@
 import pytest
+from datetime import datetime
 
 from app import llm_engine
 from app.llm_engine import (
@@ -435,3 +436,80 @@ async def test_evaluate_proactive_checkin_survives_control_characters(monkeypatc
 
     assert result["should_send"] is True
     assert "편하게 남겨주세요" in result["message_to_send"]
+
+
+# ---------------------------------------------------------------------------
+# 오늘 기록의 빈 칸 힌트 (_missing_coverage) — 능동형 체크인이 무엇을 짚을지 고르는 근거
+# ---------------------------------------------------------------------------
+
+def test_missing_coverage_only_reports_topics_whose_time_has_passed():
+    # 아침 9시에 "저녁 식사가 비었다"고 알리면 당연한 소리일 뿐 아니라,
+    # 그걸 근거로 말을 걸면 금지된 '미래 일정 사전 질문'이 된다.
+    hint = llm_engine._missing_coverage([], datetime(2026, 9, 14, 9, 30))
+
+    assert "기상·아침" in hint
+    assert "저녁 식사" not in hint
+    assert "운동" not in hint
+
+
+def test_missing_coverage_lists_evening_topics_at_night():
+    hint = llm_engine._missing_coverage(
+        ["08:00 기상", "점심으로 김치찌개"], datetime(2026, 9, 14, 22, 30)
+    )
+
+    assert "기상·아침" not in hint  # 이미 기록됨
+    assert "점심" not in hint
+    assert "저녁 식사" in hint
+    assert "운동" in hint
+    assert "오늘의 기분·소감" in hint
+
+
+def test_missing_coverage_counts_emotion_facts_as_covered():
+    hint = llm_engine._missing_coverage(
+        ["오랜만의 등산이라 개운했음"], datetime(2026, 9, 14, 23, 0)
+    )
+
+    assert "오늘의 기분·소감" not in hint
+    assert "운동" not in hint  # "등산"이 운동 키워드
+
+
+def test_missing_coverage_says_nothing_missing_when_all_covered():
+    facts = ["07:40 기상", "점심 탕볶밥", "저녁 참치캔", "퇴근 후 운동", "뿌듯한 하루였음"]
+    assert llm_engine._missing_coverage(facts, datetime(2026, 9, 14, 22, 30)) == llm_engine.NO_MISSING_TOPICS
+
+
+async def test_evaluate_proactive_checkin_passes_missing_topics_into_prompt(monkeypatch):
+    fake_provider = _FakeProvider('{"should_send": false, "message_to_send": ""}')
+    monkeypatch.setattr(llm_engine, "provider", fake_provider)
+    monkeypatch.setattr(llm_engine, "get_schedule_context", lambda: "(없음)")
+    monkeypatch.setattr(
+        llm_engine, "_missing_coverage", lambda facts, now: "저녁 식사, 오늘의 기분·소감"
+    )
+
+    await evaluate_proactive_checkin(checkin_topic="하루 마무리 회고", today_facts=[], chat_history=[])
+
+    assert "저녁 식사, 오늘의 기분·소감" in fake_provider.last_prompt
+    assert "하루 마무리 회고" in fake_provider.last_prompt
+
+
+# ---------------------------------------------------------------------------
+# 일기 프롬프트의 요일
+# ---------------------------------------------------------------------------
+
+def test_weekday_of_returns_korean_weekday():
+    assert llm_engine._weekday_of("2026-09-14") == "월요일"
+    assert llm_engine._weekday_of("2026-09-13") == "일요일"
+
+
+def test_weekday_of_returns_empty_string_for_bad_date():
+    # 프롬프트 조립은 날짜가 이상하다고 예외로 죽으면 안 된다 — 요일만 비운다.
+    assert llm_engine._weekday_of("어제") == ""
+
+
+async def test_generate_daily_note_includes_weekday_in_prompt(monkeypatch):
+    fake_provider = _FakeProvider("# 2026-09-14 일과 기록")
+    monkeypatch.setattr(llm_engine, "provider", fake_provider)
+
+    await generate_daily_note_markdown("2026-09-14", ["점심 먹음"], [])
+
+    assert "월요일" in fake_provider.last_prompt

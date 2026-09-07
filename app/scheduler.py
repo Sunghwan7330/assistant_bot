@@ -30,6 +30,14 @@ from app.logger import logger, notify_error
 DATE_FORMAT = "%Y-%m-%d"
 TIMESTAMP_FORMAT = "%Y-%m-%d %H:%M:%S"
 
+# 자정 일기 뒤에 따로 보내는 한 줄. 소급 수정 경로(과거 날짜를 말하면 그 날 일기가
+# 다시 합성된다)는 진작 있었는데 사용자에게는 그 존재가 보이지 않았다. 일기를 막 읽은
+# 직후가 빠진 걸 떠올리기 가장 좋은 순간이라 그때 알린다.
+DAILY_NOTE_FOLLOWUP = (
+    "빠진 내용이나 덧붙이고 싶은 게 있으면 지금 말씀해 주세요. "
+    "말씀해 주시면 그 날짜 일기에 다시 반영해 드립니다."
+)
+
 scheduler = AsyncIOScheduler()
 telegram_app: Application = None
 
@@ -220,6 +228,14 @@ async def run_midnight_daily_note_job():
             # reply_safely와 동일한 헬퍼).
             header = f"📜 **[{date_str} 옵시디언 일기 완결본]**\n\n"
             await _send_to_user(header + note.markdown, parse_mode=None)
+            # 후속 안내는 따로 보낸다 — 일기가 4000자를 넘어 여러 조각으로 나뉘어도
+            # 항상 맨 마지막에 오게 하려는 것. 이 안내가 실패해도 일기 본문은 이미
+            # 전달됐으므로, 바깥 except의 "일기를 만들지 못했습니다" 안내로 번지지
+            # 않도록 여기서 삼키고 로그만 남긴다.
+            try:
+                await _send_to_user(DAILY_NOTE_FOLLOWUP, parse_mode=None)
+            except Exception as e:
+                logger.warning(f"[Midnight Job]: 일기 후속 안내 전송 실패: {e}")
     except Exception as e:
         await notify_error(telegram_app, target_chat_id, f"Midnight Daily Note Job Error: {e}")
         # 이 봇의 본 산출물이다. 실패하면 사용자는 아침에 일기가 안 온 것만 보고

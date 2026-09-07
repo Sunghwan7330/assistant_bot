@@ -318,3 +318,61 @@ async def test_midnight_job_keeps_an_existing_note_when_synthesis_falls_back(mon
 
     assert read_daily_note("2026-08-18") == good_note
     assert "그대로 두었습니다" in fake_bot.send_message.call_args.kwargs["text"]
+
+
+async def test_midnight_job_invites_followup_after_the_note(monkeypatch):
+    # 소급 수정 경로는 진작 있었지만 사용자에게 그 존재가 보이지 않았다. 일기를 막 읽은
+    # 직후가 빠진 걸 떠올리기 가장 좋은 순간이라 그때 안내한다 — 반드시 본문 "뒤"에.
+    save_today_fact("2026-08-18", "테스트 사실")
+
+    async def fake_generate(date_str, today_facts, chat_logs):
+        return DailyNote("# 일기 본문", is_fallback=False)
+
+    monkeypatch.setattr(scheduler, "generate_daily_note_markdown", fake_generate)
+    monkeypatch.setattr(scheduler, "save_daily_note_if_not_downgrade",
+                        lambda date_str, note: f"/fake/{date_str}.md")
+
+    fake_bot = AsyncMock()
+    monkeypatch.setattr(scheduler, "telegram_app", SimpleNamespace(bot=fake_bot))
+    monkeypatch.setattr(scheduler, "target_chat_id", 999)
+
+    with freeze_time("2026-08-19 00:00:05"):
+        await scheduler.run_midnight_daily_note_job()
+
+    sent = [call.kwargs["text"] for call in fake_bot.send_message.call_args_list]
+    assert "# 일기 본문" in sent[0]
+    assert sent[-1] == scheduler.DAILY_NOTE_FOLLOWUP
+
+
+async def test_midnight_job_followup_failure_does_not_look_like_a_failed_note(monkeypatch):
+    # 일기 본문은 이미 전달됐는데 후속 안내만 실패했을 때, 바깥 except로 번져
+    # "일기를 만들지 못했습니다"라고 잘못 알리면 안 된다.
+    save_today_fact("2026-08-18", "테스트 사실")
+
+    async def fake_generate(date_str, today_facts, chat_logs):
+        return DailyNote("# 일기 본문", is_fallback=False)
+
+    monkeypatch.setattr(scheduler, "generate_daily_note_markdown", fake_generate)
+    monkeypatch.setattr(scheduler, "save_daily_note_if_not_downgrade",
+                        lambda date_str, note: f"/fake/{date_str}.md")
+
+    sends = []
+
+    async def flaky_send(text, parse_mode=None):
+        sends.append(text)
+        if text == scheduler.DAILY_NOTE_FOLLOWUP:
+            raise RuntimeError("전송 실패")
+
+    monkeypatch.setattr(scheduler, "_send_to_user", flaky_send)
+    monkeypatch.setattr(scheduler, "telegram_app", SimpleNamespace(bot=AsyncMock()))
+    monkeypatch.setattr(scheduler, "target_chat_id", 999)
+
+    notified = []
+    monkeypatch.setattr(scheduler, "notify_error",
+                        AsyncMock(side_effect=lambda *a: notified.append(a)))
+
+    with freeze_time("2026-08-19 00:00:05"):
+        await scheduler.run_midnight_daily_note_job()  # 예외가 새어나오면 테스트 실패
+
+    assert any("# 일기 본문" in s for s in sends)
+    assert notified == []  # 일기 자체는 성공했으므로 오류 알림은 없어야 한다
