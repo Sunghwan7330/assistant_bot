@@ -17,7 +17,12 @@ from typing import Any, Awaitable, Callable, Dict, List, Sequence, TypeVar
 from app.config import get_prompt
 from app.logger import logger
 from app.obsidian_writer import DailyNote, read_daily_note, search_daily_notes
-from app.wiki_reader import get_wiki_profile, search_wiki, get_schedule_context
+from app.wiki_reader import (
+    get_wiki_profile,
+    search_wiki,
+    get_schedule_context,
+    get_upcoming_occasions,
+)
 from app.llm_providers import get_provider
 from app.bot_tools import TOOL_SPECS, execute_tool
 
@@ -344,6 +349,7 @@ async def process_user_message(
         recent_history=_format_recent_history(chat_history),
         user_text=user_text,
         yesterday_note=_yesterday_note(date_str),
+        upcoming_occasions=get_upcoming_occasions(),
         wiki_context=_format_wiki_context(user_text),
     )
 
@@ -395,6 +401,7 @@ async def evaluate_proactive_checkin(
         facts_summary=_format_facts(today_facts, "없음"),
         recent_history=_format_recent_history(chat_history),
         schedule_context=get_schedule_context(),
+        upcoming_occasions=get_upcoming_occasions(now.date()),
         missing_topics=_missing_coverage(today_facts, now),
         last_comparable=_recent_comparable(today_facts, now.strftime("%Y-%m-%d")),
     )

@@ -330,7 +330,24 @@ Things a fresh read of the individual files won't make obvious:
     the `[[wikilink]]` text used to refer to it, so a mentioned name/place *is* the search key.
     Matched pages are injected into `process_user_message`'s prompt as `{wiki_context}`. Short common
     page titles (e.g. `집`, `회사`) will over-match; that's a known/accepted tradeoff, not a bug.
-  - If `WIKI_DIR` doesn't exist (default `OBSIDIAN_VAULT_PATH/wiki`), both functions fall back to
+  - `get_upcoming_occasions(today, horizon_days=7)` parses `wiki/schedule/*.md` and returns the
+    entries falling inside the horizon **with the date already computed** (`내일 (2026-08-31 월): …`),
+    alongside — not instead of — the raw `get_schedule_context()` text. Both go into the check-in and
+    the conversation prompt. Handing the model only the raw file means it has to do the date
+    arithmetic itself every time, and **it gets lunar birthdays wrong**: asked on 2026-08-26 when his
+    mother's birthday was, the bot converted 음력 7/19 to 양력 8/30 (correct: 8/31), repeated 8/30
+    when explicitly asked to double-check, and then volunteered that wrong date in the 8/27 22:30
+    check-in — the user had to correct it. `korean_lunar_calendar` does the conversion now, and its
+    import is optional: if the package is missing, lunar entries are skipped and solar ones still
+    work rather than the whole check-in dying. Recurring entries search the previous/current/next
+    year and take the earliest date not yet past — 음력 12-12 lands in the *following* solar January,
+    so looking only at the current year would miss the one that is days away. Parsing is deliberately
+    loose for the same reason the compile-log parsing is (the format belongs to `wiki-AGENTS.md`, not
+    here): unparseable lines are skipped, the `(양력)`/`(음력)` marker is optional and defaults to
+    solar because real entries omit it, and cross-listed duplicates (the same date and the same first
+    `[[wikilink]]` appearing in both 기념일.md and 일정.md, which the wiki does on purpose) collapse to
+    one line.
+  - If `WIKI_DIR` doesn't exist (default `OBSIDIAN_VAULT_PATH/wiki`), these functions fall back to
     empty/default output rather than erroring — don't add directory creation for it anywhere
     (`ensure_directories()` deliberately excludes `WIKI_DIR`; this bot must never create or write
     into wiki paths).

@@ -699,3 +699,36 @@ def test_is_comparable_line_rejects_headings_and_stubs():
     assert not llm_engine._is_comparable_line("# 2026-09-13 일과 기록")
     assert not llm_engine._is_comparable_line("---")
     assert not llm_engine._is_comparable_line("- 점심.")
+
+
+# ---------------------------------------------------------------------------
+# 계산된 기념일·일정이 두 프롬프트에 실제로 들어가는지
+# ---------------------------------------------------------------------------
+
+async def test_evaluate_proactive_checkin_passes_upcoming_occasions(monkeypatch):
+    fake_provider = _FakeProvider('{"should_send": false, "message_to_send": ""}')
+    monkeypatch.setattr(llm_engine, "provider", fake_provider)
+    monkeypatch.setattr(llm_engine, "get_schedule_context", lambda: "(없음)")
+    monkeypatch.setattr(
+        llm_engine, "get_upcoming_occasions",
+        lambda today=None: "- 내일 (2026-08-31 월): [[박부영]](어머니) 생일",
+    )
+
+    await evaluate_proactive_checkin("하루 마무리 회고", [], [])
+
+    assert "어머니) 생일" in fake_provider.last_prompt
+
+
+async def test_process_user_message_passes_upcoming_occasions(monkeypatch, clean_daily_notes):
+    # 실제 사고는 대화 경로에서 났다 — 사용자가 "어머니 생신이 언제야?"라고 물었고
+    # 봇이 음력을 직접 환산해 틀렸다. 그래서 이쪽 프롬프트에도 계산된 값이 들어가야 한다.
+    fake_provider = _FakeProvider('{"response_text": "네!", "extracted_facts": []}')
+    monkeypatch.setattr(llm_engine, "provider", fake_provider)
+    monkeypatch.setattr(
+        llm_engine, "get_upcoming_occasions",
+        lambda today=None: "- D-5 (2026-08-31 월): [[박부영]](어머니) 생일",
+    )
+
+    await process_user_message("어머니 생신이 언제야?", [], [], "2026-08-26")
+
+    assert "2026-08-31" in fake_provider.last_prompt

@@ -1,5 +1,6 @@
 import os
 import shutil
+from datetime import date
 
 import pytest
 
@@ -7,7 +8,9 @@ from app.config import WIKI_DIR
 from app.wiki_reader import (
     DEFAULT_SCHEDULE_CONTEXT,
     DEFAULT_WIKI_PROFILE,
+    NO_UPCOMING_OCCASIONS,
     get_schedule_context,
+    get_upcoming_occasions,
     get_wiki_profile,
     read_wiki_page,
     search_wiki,
@@ -272,3 +275,117 @@ def test_search_wiki_content_merges_overlapping_windows():
 
     assert len(results) == 1
     assert "운동 그리고 운동" in results[0]["line"]
+
+
+# ---------------------------------------------------------------------------
+# 다가오는 기념일·일정 계산 (get_upcoming_occasions)
+# ---------------------------------------------------------------------------
+
+def test_upcoming_occasions_returns_default_when_no_schedule_dir():
+    assert get_upcoming_occasions(date(2026, 9, 14)) == NO_UPCOMING_OCCASIONS
+
+
+def test_upcoming_occasions_computes_days_left_and_weekday():
+    _write("schedule/일정.md", "- 2026-09-15 (화): Claude 플랜 취소하기")
+
+    result = get_upcoming_occasions(date(2026, 9, 14))
+
+    assert "내일" in result
+    assert "2026-09-15 화" in result
+    assert "Claude 플랜 취소하기" in result
+
+
+def test_upcoming_occasions_labels_today_and_dday():
+    _write("schedule/일정.md", "- 2026-09-14 (월): 오늘 일정\n- 2026-09-18 (금): 나흘 뒤 일정")
+
+    result = get_upcoming_occasions(date(2026, 9, 14))
+
+    assert "오늘 (2026-09-14" in result
+    assert "D-4 (2026-09-18" in result
+
+
+def test_upcoming_occasions_converts_lunar_birthday_correctly():
+    # 실제 사고 회귀: 2026-08-26에 봇이 음력 7/19를 양력 8/30이라 두 번 답했고
+    # (정답 8/31), 그 틀린 날짜로 8/27 체크인에서 먼저 언급까지 했다.
+    _write("schedule/기념일.md", "- 07-19 (음력): [[박부영]](어머니) 생일")
+
+    result = get_upcoming_occasions(date(2026, 8, 26))
+
+    assert "2026-08-31" in result
+    assert "2026-08-30" not in result
+    assert "음력" in result  # 환산된 값임을 프롬프트에서 알 수 있어야 한다
+
+
+def test_upcoming_occasions_finds_lunar_date_that_falls_in_next_solar_year():
+    # 음력 12-12는 양력으로 이듬해 1월이다. 올해 연도만 넣어보면 눈앞의 날짜를 놓친다.
+    _write("schedule/기념일.md", "- 12-12 (음력): [[조용선]](아버지) 생일")
+
+    result = get_upcoming_occasions(date(2027, 1, 14))
+
+    assert "2027-01-19" in result
+
+
+def test_upcoming_occasions_rolls_recurring_date_to_next_year():
+    _write("schedule/기념일.md", "- 01-22 (양력): [[최서영]] 생일")
+
+    # 올해 1/22은 이미 지났으므로 내년 1/22이 잡혀야 하고, 지평선 밖이라 안 나온다.
+    assert get_upcoming_occasions(date(2026, 9, 14)) == NO_UPCOMING_OCCASIONS
+    # 내년 1/22 직전이면 잡힌다.
+    assert "2027-01-22" in get_upcoming_occasions(date(2027, 1, 20))
+
+
+def test_upcoming_occasions_respects_horizon():
+    _write("schedule/일정.md", "- 2026-11-22 (일): [[김형주]] 결혼식")
+
+    assert get_upcoming_occasions(date(2026, 9, 14)) == NO_UPCOMING_OCCASIONS
+    assert "결혼식" in get_upcoming_occasions(date(2026, 11, 18))
+
+
+def test_upcoming_occasions_excludes_past_dates():
+    _write("schedule/일정.md", "- 2026-09-10 (목): 지나간 일정")
+
+    assert get_upcoming_occasions(date(2026, 9, 14)) == NO_UPCOMING_OCCASIONS
+
+
+def test_upcoming_occasions_parses_line_without_calendar_marker():
+    # 실제 파일에는 "- **11-23: ...**"처럼 (양력) 표기가 빠지고 강조가 붙은 줄도 있다.
+    _write("schedule/기념일.md", "- **11-23: [[최서영]]과의 교제 기념일** (2014-11-23 시작)")
+
+    result = get_upcoming_occasions(date(2026, 11, 20))
+
+    assert "2026-11-23" in result
+    assert "**" not in result  # 강조 기호는 털어낸다
+
+
+def test_upcoming_occasions_dedupes_cross_listed_entry():
+    # 위키가 같은 날짜를 기념일.md와 일정.md 양쪽에 일부러 교차 등재한다.
+    _write("schedule/기념일.md", "- 11-23 (양력): [[최서영]]과의 교제 기념일")
+    _write("schedule/일정.md", "- 2026-11-23 (월): [[최서영]]과 12주년 (기념일에도 등재)")
+
+    result = get_upcoming_occasions(date(2026, 11, 20))
+
+    assert len(result.splitlines()) == 1
+
+
+def test_upcoming_occasions_ignores_unparseable_lines():
+    # 형식은 위키 쪽 소유라, 해석 못 하는 줄이 섞여도 죽지 않고 건너뛰어야 한다.
+    _write(
+        "schedule/기념일.md",
+        "---\ntype: schedule-recurring\n---\n\n"
+        "# 기념일\n\n> 형식: `- MM-DD (양력/음력): 무엇`\n\n"
+        "## 생일\n- 09-16 (양력): [[김승수]] 생일\n"
+        "- 날짜 없는 이상한 줄\n",
+    )
+
+    result = get_upcoming_occasions(date(2026, 9, 14))
+
+    assert result.splitlines() == [f"- D-2 (2026-09-16 수): [[김승수]] 생일"]
+
+
+def test_upcoming_occasions_truncates_long_description():
+    _write("schedule/일정.md", "- 2026-09-16 (수): " + "아주 긴 설명 " * 30)
+
+    line = get_upcoming_occasions(date(2026, 9, 14)).splitlines()[0]
+
+    assert len(line) < 140
+    assert line.endswith("…")

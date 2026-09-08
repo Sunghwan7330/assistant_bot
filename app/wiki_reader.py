@@ -10,16 +10,41 @@ Obsidian [[링크]] 텍스트와 정확히 일치하므로, 사용자 메시지�
 """
 import glob
 import os
+import re
+from datetime import date, datetime, timedelta
 from typing import Any, Dict, List, Optional
 
 from app.config import WIKI_DIR
 from app.file_utils import read_text_file
+from app.logger import logger
+
+# 음력 → 양력 변환. 없으면 음력 항목만 조용히 건너뛴다 — 이 패키지 하나가 없다고
+# 체크인 전체가 죽을 이유는 없고, 양력 기념일은 그대로 계산된다.
+try:
+    from korean_lunar_calendar import KoreanLunarCalendar
+except ImportError:  # pragma: no cover - 의존성이 설치된 환경에서는 타지 않는다
+    KoreanLunarCalendar = None
 
 # 위키 파일을 못 읽었을 때 로그에 붙는 접두어.
 _LOG = "[Wiki]"
 
 DEFAULT_WIKI_PROFILE = "(위키 프로필이 아직 없습니다. wiki/나.md가 생성되면 자동으로 반영됩니다.)"
 DEFAULT_SCHEDULE_CONTEXT = "(등록된 일정/기념일이 없습니다.)"
+
+# 며칠 앞까지를 "가까운 일정"으로 볼지. 봇이 먼저 꺼내도 어색하지 않은 범위이면서,
+# 실제 사고가 났던 거리(2026-08-26에 물어본 8/31 생신 = D-5)를 덮는 값.
+UPCOMING_HORIZON_DAYS = 7
+NO_UPCOMING_OCCASIONS = "(가까운 기념일·일정이 없습니다.)"
+# 한 항목에서 프롬프트로 넘길 설명 길이. 기념일 줄에는 근거·주의사항이 길게 붙어 있다.
+_OCCASION_DESC_CHARS = 90
+
+# schedule/*.md 한 줄을 해석하는 두 패턴. 형식은 위키 쪽(wiki-AGENTS.md) 소유라
+# 느슨하게 읽는다 — 해석 안 되는 줄은 조용히 건너뛰고, 형식이 바뀌어도 이 모듈이
+# 예외로 죽지 않는다. 실제 파일에는 `- 11-23: ...`처럼 (양력) 표기가 빠진 줄도 있어서
+# 달력 표기는 선택값으로 두고 없으면 양력으로 본다.
+_RECURRING_LINE = re.compile(r"^\s*-\s*\**\s*(\d{1,2})-(\d{1,2})\s*\**\s*(?:\((양력|음력)\))?\s*\**\s*:\s*(.+)$")
+_ONEOFF_LINE = re.compile(r"^\s*-\s*(\d{4})-(\d{1,2})-(\d{1,2})\b[^:]*:\s*(.+)$")
+_WEEKDAYS = ["월", "화", "수", "목", "금", "토", "일"]
 
 # 파일명 매칭(search_wiki) 대상에서 제외하는 카탈로그/메타 페이지. 개별 인물/장소/일
 # 페이지만 검색한다.
@@ -69,6 +94,141 @@ def get_schedule_context() -> str:
             sections.append(f"### {label}\n{content.strip()}")
 
     return "\n\n".join(sections) if sections else DEFAULT_SCHEDULE_CONTEXT
+
+
+def _lunar_to_solar(year: int, month: int, day: int) -> Optional[date]:
+    """음력 연월일의 그 해 양력 날짜. 변환기가 없거나 실패하면 None."""
+    if KoreanLunarCalendar is None:
+        return None
+    try:
+        calendar = KoreanLunarCalendar()
+        calendar.setLunarDate(year, month, day, False)  # False = 평달(윤달 아님)
+        iso = calendar.SolarIsoFormat()
+        return datetime.strptime(iso, "%Y-%m-%d").date() if iso else None
+    except Exception:
+        return None
+
+
+def _next_occurrence(month: int, day: int, calendar_kind: str, today: date) -> Optional[date]:
+    """
+    매년 반복되는 날짜(생일/기일)의 '오늘 이후 가장 가까운' 양력 날짜.
+
+    후보 연도를 작년부터 훑는 이유는 음력 때문이다 — 음력 12-12는 양력으로 이듬해
+    1월이라, 올해 연도만 넣어보면 지금 눈앞에 다가온 그 날짜를 놓친다.
+    """
+    candidates = []
+    for year in (today.year - 1, today.year, today.year + 1):
+        if calendar_kind == "음력":
+            solar = _lunar_to_solar(year, month, day)
+        else:
+            try:
+                solar = date(year, month, day)
+            except ValueError:  # 2/30 같은 오기, 혹은 평년의 2/29
+                solar = None
+        if solar and solar >= today:
+            candidates.append(solar)
+    return min(candidates) if candidates else None
+
+
+def _parse_occasions(today: date) -> List[Dict[str, Any]]:
+    """schedule/*.md를 훑어 (양력 날짜, 설명) 목록으로. 해석 못 한 줄은 버린다."""
+    schedule_dir = os.path.join(WIKI_DIR, "schedule")
+    if not os.path.isdir(schedule_dir):
+        return []
+
+    found: List[Dict[str, Any]] = []
+    for path in sorted(glob.glob(os.path.join(schedule_dir, "*.md"))):
+        if os.path.basename(path) in _EXCLUDED_FILENAMES:
+            continue
+        content = read_text_file(path, _LOG)
+        if not content:
+            continue
+
+        for line in content.splitlines():
+            recurring = _RECURRING_LINE.match(line)
+            if recurring:
+                month, day, kind, desc = recurring.groups()
+                when = _next_occurrence(int(month), int(day), kind or "양력", today)
+                if when:
+                    found.append({"date": when, "desc": desc, "kind": kind or "양력",
+                                  "source": f"{month}-{day}"})
+                continue
+
+            oneoff = _ONEOFF_LINE.match(line)
+            if oneoff:
+                year, month, day, desc = oneoff.groups()
+                try:
+                    when = date(int(year), int(month), int(day))
+                except ValueError:
+                    continue
+                found.append({"date": when, "desc": desc, "kind": None, "source": None})
+
+    return found
+
+
+def _clean_occasion_desc(raw: str) -> str:
+    """설명 한 줄을 프롬프트에 넣을 형태로. 강조 기호를 털고 길면 자른다."""
+    desc = raw.replace("**", "").strip()
+    if len(desc) <= _OCCASION_DESC_CHARS:
+        return desc
+    # 자를 때 단어 중간에서 끊기지 않게 마지막 공백까지만 남기고, 잘렸음을 표시한다.
+    cut = desc[:_OCCASION_DESC_CHARS].rsplit(" ", 1)[0]
+    return f"{cut}…"
+
+
+def _first_wikilink(desc: str) -> str:
+    """설명에 처음 등장하는 [[위키링크]] 대상. 없으면 빈 문자열."""
+    match = re.search(r"\[\[([^\]|]+)", desc)
+    return match.group(1).strip() if match else ""
+
+
+def get_upcoming_occasions(today: Optional[date] = None,
+                           horizon_days: int = UPCOMING_HORIZON_DAYS) -> str:
+    """
+    오늘부터 horizon_days 안에 있는 기념일·일정을 **날짜를 계산해서** 돌려준다.
+
+    get_schedule_context()가 파일 원문을 통째로 넘기는 것과 역할이 다르다. 원문만
+    넘기면 "오늘 또는 내일에 해당하는 게 있나"를 LLM이 매번 스스로 날짜 계산해야 하고,
+    **음력은 아예 틀린다** — 2026-08-26 사용자가 어머니 생신을 물었을 때 봇은 음력
+    7/19를 양력 8/30이라 답했고(정답 8/31), 다시 확인을 요청받고도 8/30이라 답했으며,
+    그 틀린 날짜로 8/27 체크인에서 먼저 언급까지 했다. 사용자가 직접 정정해야 했다.
+    여기서 D-n과 양력 날짜를 계산해 박아주면 그 계산이 프롬프트에서 사라진다.
+
+    원문(get_schedule_context)은 그대로 같이 넘긴다 — "조율 중, 확정 아님" 같은
+    뉘앙스는 파싱으로 못 살리고 LLM이 읽어야 하는 정보다.
+    """
+    today = today or date.today()
+    horizon = today + timedelta(days=horizon_days)
+
+    upcoming = [o for o in _parse_occasions(today) if today <= o["date"] <= horizon]
+    if not upcoming:
+        return NO_UPCOMING_OCCASIONS
+
+    lines = []
+    seen = set()
+    for occasion in sorted(upcoming, key=lambda o: o["date"]):
+        when = occasion["date"]
+        desc = _clean_occasion_desc(occasion["desc"])
+
+        # 같은 날짜에 같은 사람이 두 번 나오면 위키가 일부러 교차 등재한 것이다
+        # (기념일.md의 "11-23 교제 기념일"과 일정.md의 "11-23 12주년"이 그 예 —
+        # 후자에 "[[기념일]]에도 등재"라고 적혀 있다). 먼저 읽힌 쪽만 남긴다.
+        key = (when, _first_wikilink(desc))
+        if key in seen:
+            continue
+        seen.add(key)
+
+        days_left = (when - today).days
+        label = "오늘" if days_left == 0 else ("내일" if days_left == 1 else f"D-{days_left}")
+        lunar_note = (
+            f" (음력 {occasion['source']}을 올해 양력으로 환산)"
+            if occasion["kind"] == "음력" else ""
+        )
+        lines.append(
+            f"- {label} ({when.isoformat()} {_WEEKDAYS[when.weekday()]}): {desc}{lunar_note}"
+        )
+
+    return "\n".join(lines)
 
 
 def read_wiki_page(relative_path: str) -> Optional[str]:
