@@ -4,3 +4,4 @@ anthropic>=0.40.0
 apscheduler>=3.10.0
 python-dotenv>=1.0.0
 pydantic>=2.0.0
+korean-lunar-calendar>=0.3.1
