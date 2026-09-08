@@ -38,6 +38,14 @@ DAILY_NOTE_FOLLOWUP = (
     "말씀해 주시면 그 날짜 일기에 다시 반영해 드립니다."
 )
 
+# 체크인 판단(LLM 호출)이 재시도까지 다 실패했을 때, 몇 분 뒤에 딱 한 번 더 시도할지.
+# evaluate_proactive_checkin 안의 재시도(5초/15초)는 순간적인 503을 넘기기 위한 것이라
+# 네트워크가 몇 분 단위로 끊긴 경우엔 세 번 다 같은 이유로 죽는다 — 2026-09-13 22:30
+# 회고 체크인이 DNS 오류로 그렇게 통째로 사라졌고, 그날 감정·소감을 물어볼 기회는
+# 하루에 그 슬롯 하나뿐이었다. 20분이면 일시적 장애는 대개 지나가 있고, 체크인 시각이
+# 그만큼 밀려도 이 봇의 체크인은 "정각에 와야 하는 알림"이 아니라서 괜찮다.
+CHECKIN_RETRY_DELAY_MINUTES = 20
+
 scheduler = AsyncIOScheduler()
 telegram_app: Application = None
 
@@ -166,7 +174,27 @@ async def _notify_user_safely(text: str) -> None:
 # Job 1. 능동형 체크인
 # ---------------------------------------------------------------------------
 
-async def run_proactive_checkin_job(topic: str):
+def _schedule_checkin_retry(topic: str) -> None:
+    """
+    실패한 체크인을 CHECKIN_RETRY_DELAY_MINUTES 뒤에 한 번만 다시 돌리도록 일회성 job을
+    건다. 재시도분은 is_retry=True로 들어가므로 또 실패해도 다시 걸지 않는다 — 장애가
+    길어질 때 20분마다 무한히 자라는 job 사슬이 되지 않게 하려는 것.
+    """
+    run_date = datetime.now() + timedelta(minutes=CHECKIN_RETRY_DELAY_MINUTES)
+    scheduler.add_job(
+        run_proactive_checkin_job,
+        "date",
+        run_date=run_date,
+        kwargs={"topic": topic, "is_retry": True},
+        name=f"checkin_retry:{topic}",
+    )
+    logger.warning(
+        f"[Scheduler]: 체크인 판단 실패({topic}). "
+        f"{run_date.strftime(TIMESTAMP_FORMAT)}에 한 번 더 시도합니다."
+    )
+
+
+async def run_proactive_checkin_job(topic: str, is_retry: bool = False):
     if not _can_send():
         logger.info(f"[Scheduler]: Target chat_id not set yet. Skipping checkin: {topic}")
         return
@@ -174,6 +202,17 @@ async def run_proactive_checkin_job(topic: str):
     try:
         date_str = datetime.now().strftime(DATE_FORMAT)
         decision = await evaluate_proactive_checkin(topic, get_today_facts(date_str), get_recent_chat_logs(limit=10))
+
+        # "보내지 않기로 판단함"과 "판단 자체를 못 함"은 다르다. 전자는 정상 동작이라
+        # 그냥 넘어가지만, 후자는 그 시간대의 체크인이 통째로 사라진 것이므로 한 번 더
+        # 시도한다 (evaluate_proactive_checkin이 failed 플래그로 구분해서 준다).
+        if decision.get("failed"):
+            if not is_retry:
+                _schedule_checkin_retry(topic)
+            else:
+                logger.error(f"[Scheduler]: 체크인 재시도도 실패({topic}). 이번 체크인은 건너뜁니다.")
+            return
+
         if not (decision.get("should_send") and decision.get("message_to_send")):
             return
 

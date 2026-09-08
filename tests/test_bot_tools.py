@@ -1,3 +1,4 @@
+import logging
 import os
 import shutil
 
@@ -133,3 +134,39 @@ def test_search_memory_missing_argument_does_not_raise():
     result = execute_tool("search_memory", {})
 
     assert "오류가 발생했습니다" in result
+
+
+# ---------------------------------------------------------------------------
+# 도구 호출 로깅 — 프롬프트 밖에서는 보이지 않는 tool-use를 관측 가능하게
+# ---------------------------------------------------------------------------
+
+def test_execute_tool_logs_call_and_result(caplog):
+    os.makedirs(_DAILY_NOTES_DIR, exist_ok=True)
+    with open(os.path.join(_DAILY_NOTES_DIR, "2026-08-15.md"), "w", encoding="utf-8") as f:
+        f.write("- 본가 방문")
+
+    with caplog.at_level(logging.INFO, logger="telegram_assistant"):
+        execute_tool("read_daily_note", {"date": "2026-08-15"})
+
+    assert any("[Tool] read_daily_note" in r.message and "본가 방문" in r.message for r in caplog.records)
+
+
+def test_execute_tool_logs_failures_too(caplog):
+    # 도구가 아무것도 못 찾은 것도 관측 대상이다 — 검색 키워드 지시를 고쳤을 때
+    # 효과가 있었는지 판정하려면 "못 찾음"이 로그에 남아야 한다.
+    with caplog.at_level(logging.INFO, logger="telegram_assistant"):
+        execute_tool("read_daily_note", {"date": "2026-08-15"})
+
+    assert any("[Tool] read_daily_note" in r.message for r in caplog.records)
+
+
+def test_execute_tool_log_truncates_long_results(caplog):
+    os.makedirs(_DAILY_NOTES_DIR, exist_ok=True)
+    with open(os.path.join(_DAILY_NOTES_DIR, "2026-08-15.md"), "w", encoding="utf-8") as f:
+        f.write("가" * 5000)
+
+    with caplog.at_level(logging.INFO, logger="telegram_assistant"):
+        execute_tool("read_daily_note", {"date": "2026-08-15"})
+
+    tool_logs = [r.message for r in caplog.records if "[Tool]" in r.message]
+    assert tool_logs and len(tool_logs[0]) < 400  # 일기 전문이 로그를 덮지 않는다

@@ -11,12 +11,12 @@ llm_providers.get_provider()가 골라준 객체의 공통 인터페이스만 �
 """
 import asyncio
 import json
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any, Awaitable, Callable, Dict, List, Sequence, TypeVar
 
 from app.config import get_prompt
 from app.logger import logger
-from app.obsidian_writer import DailyNote
+from app.obsidian_writer import DailyNote, read_daily_note, search_daily_notes
 from app.wiki_reader import get_wiki_profile, search_wiki, get_schedule_context
 from app.llm_providers import get_provider
 from app.bot_tools import TOOL_SPECS, execute_tool
@@ -41,6 +41,22 @@ CHECKIN_COVERAGE = (
                               "좋았", "재밌", "재미", "홀가분", "후련")),
 )
 NO_MISSING_TOPICS = "없음 (지금까지 들어온 기록으로 충분합니다)"
+
+# 오늘 이미 기록된 항목의 '직전 기록'을 찾아줄 때 제외할 항목. 기분·소감은 비교해봐야
+# "지난번엔 뿌듯하셨는데"가 되어 감정을 유도가 아니라 압박하는 말이 된다.
+COMPARABLE_EXCLUDED = ("오늘의 기분·소감",)
+# 한 번에 넘기는 비교 대상 수. 체크인은 어차피 하나만 골라 말하므로 후보만 몇 개 준다.
+MAX_COMPARABLE_TOPICS = 3
+# 지난 일기를 몇 건까지 훑어보고 '직전 기록'을 고를지. 같은 날 일기에서 최대 3줄이
+# 걸리므로 오늘·오늘 근처 기록을 건너뛰고도 과거 것이 남을 만큼은 봐야 한다.
+_COMPARABLE_SEARCH_LIMIT = 12
+NO_COMPARABLE = "없음 (오늘 기록과 견줄 지난 기록을 찾지 못했습니다)"
+# 비교 대상으로 쓸 수 없는 줄의 최소 길이. 일기에는 "## 🍱 점심" 같은 시간대 섹션
+# 제목이 항상 있어서, 걸러내지 않으면 '점심'으로 찾을 때마다 내용이 아니라 제목이
+# 먼저 걸린다 (실제 볼트로 확인: "점심" -> "## 🍱 점심"만 나왔다).
+_MIN_COMPARABLE_LINE_CHARS = 10
+
+YESTERDAY_NOTE_MISSING = "(어제 일기가 아직 없습니다.)"
 
 # 재시도 간격(초). 시도 횟수는 len(delays) + 1이다.
 # 사용자가 실시간으로 답을 기다리는 경로라 짧게 한 번만 — 503 한 번에 바로 "오류
@@ -205,6 +221,76 @@ def _missing_coverage(today_facts: List[str], now: datetime) -> str:
     return ", ".join(missing) if missing else NO_MISSING_TOPICS
 
 
+def _is_comparable_line(line: str) -> bool:
+    """
+    일기에서 뽑아온 줄이 '지난 기록'으로 쓸 만한지. 제목 줄(`## 🍱 점심`)과 frontmatter
+    구분선은 키워드를 포함해도 내용이 없어서, 그대로 넘기면 체크인이 "지난번엔 점심이
+    점심이셨네요" 꼴이 된다.
+    """
+    stripped = line.strip()
+    if stripped.startswith("#") or stripped.startswith("---"):
+        return False
+    return len(stripped.lstrip("-*> ").strip()) >= _MIN_COMPARABLE_LINE_CHARS
+
+
+def _recent_comparable(today_facts: List[str], date_str: str) -> str:
+    """
+    오늘 기록에 **이미 들어온** 활동의 '직전 기록'을 지난 일기에서 찾아 한 줄씩 돌려준다.
+
+    _missing_coverage가 비어 있는 칸을 짚게 하는 힌트라면, 이건 그 반대다 — 이미 채워진
+    칸을 지난 기록과 견주게 한다. 빈 칸을 알려주면 돌아오는 건 또 하나의 사실뿐이지만
+    (측정: 2026-08-13~09-13 사용자 발화 175건 중 감정·소감이 담긴 건 1건), "지난번보다
+    한 세트 줄었다" 같은 차이는 사실로 답할 수가 없어서 자연히 "어땠는지"가 따라온다.
+
+    검색 키워드로 CHECKIN_COVERAGE의 키워드 중 **오늘 실제로 걸린 것**을 쓰는 게 핵심이다.
+    오늘 fact에 "데드리프트"가 있으면 '운동'이 아니라 "데드리프트"로 찾으므로, 종목이
+    같은 기록만 비교 대상이 된다.
+
+    시각 게이트는 없다 — 이미 기록된 것만 다루므로 "아직 안 한 일을 미리 묻는" 위험이
+    애초에 없다.
+    """
+    joined = " ".join(today_facts)
+    lines: List[str] = []
+
+    for name, _after_hour, keywords in CHECKIN_COVERAGE:
+        if name in COMPARABLE_EXCLUDED:
+            continue
+        matched = next((k for k in keywords if k in joined), None)
+        if not matched:
+            continue
+
+        for hit in search_daily_notes(matched, max_results=_COMPARABLE_SEARCH_LIMIT):
+            # 오늘(그리고 소급 갱신 중이면 그 이후) 일기는 비교 대상이 아니다.
+            if hit["date"] >= date_str or not _is_comparable_line(hit["line"]):
+                continue
+            lines.append(f"- {name}(\"{matched}\"): {hit['date']} 일기 — {hit['line']}")
+            break
+
+        if len(lines) >= MAX_COMPARABLE_TOPICS:
+            break
+
+    return "\n".join(lines) if lines else NO_COMPARABLE
+
+
+def _yesterday_note(date_str: str) -> str:
+    """
+    date_str 하루 전 일기 본문. 대화 중에 "평소와 달라진 점"을 짚으려면 비교할 어제가
+    있어야 하는데, 지금까지 프롬프트에 들어가던 위키 프로필(나.md)은 몇 달을 뭉친
+    종합 초상이라 "어제보다 늦게 일어났다" 같은 건 알 수가 없었다. 위키는 새벽 compile
+    기준이라 어제 일이 아직 안 들어가 있는 경우도 많다.
+
+    파일이 없거나(아직 자정 합성 전) 날짜 형식이 깨졌으면 안내 문구로 대체한다 —
+    여기서 예외가 나면 메시지 처리 전체가 죽는다.
+    """
+    try:
+        prev = (datetime.strptime(date_str, "%Y-%m-%d") - timedelta(days=1)).strftime("%Y-%m-%d")
+    except ValueError:
+        return YESTERDAY_NOTE_MISSING
+
+    content = read_daily_note(prev)
+    return f"[{prev} 일기]\n{content.strip()}" if content and content.strip() else YESTERDAY_NOTE_MISSING
+
+
 def _format_wiki_context(user_text: str) -> str:
     """사용자 메시지에 이름이 등장하는 위키 페이지들을 프롬프트에 끼워 넣을 형태로."""
     wiki_matches = search_wiki(user_text)
@@ -257,6 +343,7 @@ async def process_user_message(
         facts_summary=_format_facts(today_facts, "없음"),
         recent_history=_format_recent_history(chat_history),
         user_text=user_text,
+        yesterday_note=_yesterday_note(date_str),
         wiki_context=_format_wiki_context(user_text),
     )
 
@@ -288,21 +375,28 @@ async def evaluate_proactive_checkin(
 ) -> Dict[str, Any]:
     """
     정해진 시각에 먼저 말을 걸지(should_send), 건다면 뭐라고 할지(message_to_send)를
-    LLM이 판단한다. 실패하면 이번 체크인은 그냥 건너뛴다 — 기다리는 사람이 없으므로
-    조용히 넘어가는 게 맞다.
+    LLM이 판단한다.
+
+    실패했을 때 돌아가는 dict에는 `failed: True`가 붙는다 — 호출부(scheduler)가 "LLM이
+    보내지 말라고 판단함"과 "판단 자체를 못 함"을 구분해야 하기 때문이다. 둘 다 조용히
+    넘어가던 시절, 2026-09-13 22:30 회고 체크인이 DNS 오류로 3연속 실패해 그날의 유일한
+    감정 유도 슬롯이 통째로 사라졌는데 로그 말고는 아무 흔적도 남지 않았다.
+    API 키가 없는 경우는 재시도해도 달라질 게 없으니 failed를 달지 않는다.
     """
     if not provider.available:
         return {"should_send": False, "message_to_send": ""}
 
+    now = datetime.now()
     prompt = f"{get_prompt('persona')}\n\n" + render_template(
         get_prompt("proactive_checkin"),
         wiki_profile=get_wiki_profile(),
-        current_time=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        current_time=now.strftime("%Y-%m-%d %H:%M:%S"),
         checkin_topic=checkin_topic,
         facts_summary=_format_facts(today_facts, "없음"),
         recent_history=_format_recent_history(chat_history),
         schedule_context=get_schedule_context(),
-        missing_topics=_missing_coverage(today_facts, datetime.now()),
+        missing_topics=_missing_coverage(today_facts, now),
+        last_comparable=_recent_comparable(today_facts, now.strftime("%Y-%m-%d")),
     )
 
     async def attempt() -> Dict[str, Any]:
@@ -313,7 +407,7 @@ async def evaluate_proactive_checkin(
         return await _with_retries("Proactive Checkin LLM Error", BACKGROUND_RETRY_DELAYS, attempt)
     except Exception as e:
         logger.error(f"[Proactive Checkin LLM Error]: 재시도 모두 실패: {e}")
-        return {"should_send": False, "message_to_send": ""}
+        return {"should_send": False, "message_to_send": "", "failed": True}
 
 
 # --------------------------------------------------------------------------
