@@ -1,7 +1,11 @@
+import os
+import shutil
+
 import pytest
 from datetime import datetime
 
 from app import llm_engine
+from app.config import OBSIDIAN_VAULT_PATH
 from app.llm_engine import (
     LLMJsonError,
     clean_json_text,
@@ -513,3 +517,185 @@ async def test_generate_daily_note_includes_weekday_in_prompt(monkeypatch):
     await generate_daily_note_markdown("2026-09-14", ["점심 먹음"], [])
 
     assert "월요일" in fake_provider.last_prompt
+
+
+# ---------------------------------------------------------------------------
+# 지난 기록과의 비교 (_recent_comparable) — 체크인이 "차이"를 짚게 하는 근거
+# ---------------------------------------------------------------------------
+
+def _write_daily_note(date_str, body):
+    notes_dir = os.path.join(OBSIDIAN_VAULT_PATH, "Daily Notes")
+    os.makedirs(notes_dir, exist_ok=True)
+    with open(os.path.join(notes_dir, f"{date_str}.md"), "w", encoding="utf-8") as f:
+        f.write(body)
+
+
+@pytest.fixture
+def clean_daily_notes():
+    notes_dir = os.path.join(OBSIDIAN_VAULT_PATH, "Daily Notes")
+    if os.path.isdir(notes_dir):
+        shutil.rmtree(notes_dir)
+    yield
+    if os.path.isdir(notes_dir):
+        shutil.rmtree(notes_dir)
+
+
+def test_recent_comparable_finds_previous_record_of_same_activity(clean_daily_notes):
+    _write_daily_note("2026-09-03", "- 데드리프트 25회 x 7세트")
+    _write_daily_note("2026-08-27", "- 데드리프트 25회 x 8세트")
+
+    hint = llm_engine._recent_comparable(["저녁에 데드리프트 25회 x 6세트"], "2026-09-14")
+
+    # 같은 종목의 가장 최근 기록 하나만 — 8/27이 아니라 9/3이어야 한다.
+    assert "2026-09-03" in hint
+    assert "2026-08-27" not in hint
+    assert "7세트" in hint
+
+
+def test_recent_comparable_searches_by_the_specific_keyword_that_matched_today(clean_daily_notes):
+    # 오늘 fact에 "데드리프트"가 있으면 '운동' 같은 총칭이 아니라 그 종목으로 찾아야
+    # "지난번보다 한 세트 줄었다"는 비교가 가능해진다.
+    _write_daily_note("2026-09-09", "- 스쿼트 25회 x 6세트\n- 스탭퍼 45분")
+    _write_daily_note("2026-09-07", "- 데드리프트 25회 x 8세트")
+
+    hint = llm_engine._recent_comparable(["데드리프트 함"], "2026-09-14")
+
+    assert "데드리프트" in hint
+    assert "스쿼트" not in hint
+
+
+def test_recent_comparable_skips_today_and_later_notes(clean_daily_notes):
+    # 소급 갱신 중이면 오늘 이후 일기가 이미 있을 수 있는데, 그건 비교 대상이 아니다.
+    _write_daily_note("2026-09-14", "- 점심 식사로 천미향에서 탕볶밥을 먹음.")
+    _write_daily_note("2026-09-20", "- 점심 식사로 파스타를 먹음.")
+    _write_daily_note("2026-09-10", "- 점심 식사로 카레마치에서 믹스카츠카레를 먹음.")
+
+    hint = llm_engine._recent_comparable(["점심 순대국밥"], "2026-09-14")
+
+    assert "2026-09-10" in hint
+    assert "2026-09-14" not in hint
+    assert "2026-09-20" not in hint
+
+
+def test_recent_comparable_excludes_emotion_topic(clean_daily_notes):
+    # 감정을 비교하면 "지난번엔 뿌듯하셨는데"가 되어 유도가 아니라 압박이 된다.
+    _write_daily_note("2026-09-10", "- 오랜만의 등산이라 개운했음")
+
+    hint = llm_engine._recent_comparable(["오늘은 좀 피곤했음"], "2026-09-14")
+
+    assert hint == llm_engine.NO_COMPARABLE
+
+
+def test_recent_comparable_returns_placeholder_when_nothing_to_compare(clean_daily_notes):
+    _write_daily_note("2026-09-10", "- 점심 카레")
+
+    hint = llm_engine._recent_comparable(["오늘 처음으로 볼링을 침"], "2026-09-14")
+
+    assert hint == llm_engine.NO_COMPARABLE
+
+
+def test_recent_comparable_caps_number_of_topics(clean_daily_notes):
+    _write_daily_note(
+        "2026-09-10",
+        "- **07:40** 기상. 아침으로 그릭요거트를 먹고 출근.\n"
+        "- 점심 식사로 카레마치에서 믹스카츠카레를 먹음.\n"
+        "- 저녁 식사로 삼겹살을 구워 먹음.\n"
+        "- 퇴근 후 운동으로 스탭퍼 45분을 진행함.",
+    )
+
+    hint = llm_engine._recent_comparable(
+        ["08:00 기상", "점심 순대국밥", "저녁 파스타", "운동으로 턱걸이"], "2026-09-14"
+    )
+
+    # 네 항목이 다 걸려도 후보는 상한까지만 — 체크인은 어차피 하나만 골라 말한다.
+    assert len(hint.splitlines()) == llm_engine.MAX_COMPARABLE_TOPICS
+
+
+async def test_evaluate_proactive_checkin_passes_comparable_into_prompt(monkeypatch):
+    fake_provider = _FakeProvider('{"should_send": false, "message_to_send": ""}')
+    monkeypatch.setattr(llm_engine, "provider", fake_provider)
+    monkeypatch.setattr(llm_engine, "get_schedule_context", lambda: "(없음)")
+    monkeypatch.setattr(
+        llm_engine, "_recent_comparable", lambda facts, date_str: "- 운동: 2026-09-03 일기 — 데드리프트 7세트"
+    )
+
+    await evaluate_proactive_checkin(
+        checkin_topic="하루 마무리 회고", today_facts=["데드리프트 6세트"], chat_history=[]
+    )
+
+    assert "데드리프트 7세트" in fake_provider.last_prompt
+
+
+async def test_evaluate_proactive_checkin_marks_total_failure(monkeypatch):
+    # "보내지 않기로 판단함"과 "판단 자체를 못 함"을 호출부가 구분할 수 있어야 한다.
+    monkeypatch.setattr(llm_engine, "provider", _FlakyProvider(fail_times=99, success_text="{}"))
+    monkeypatch.setattr(llm_engine.asyncio, "sleep", _no_op_async_sleep)
+
+    result = await evaluate_proactive_checkin("하루 마무리 회고", [], [])
+
+    assert result["should_send"] is False
+    assert result["failed"] is True
+
+
+async def test_evaluate_proactive_checkin_does_not_mark_normal_skip_as_failure(monkeypatch):
+    monkeypatch.setattr(llm_engine, "provider", _FakeProvider('{"should_send": false, "message_to_send": ""}'))
+    monkeypatch.setattr(llm_engine, "get_schedule_context", lambda: "(없음)")
+
+    result = await evaluate_proactive_checkin("점심 식사 메뉴 확인", [], [])
+
+    assert result.get("failed") is None
+
+
+# ---------------------------------------------------------------------------
+# 어제 일기 주입 (_yesterday_note) — 대화 중 "달라진 점"을 짚을 근거
+# ---------------------------------------------------------------------------
+
+def test_yesterday_note_reads_previous_day(clean_daily_notes):
+    _write_daily_note("2026-09-13", "# 2026-09-13 일과 기록\n- 08:00 기상")
+
+    result = llm_engine._yesterday_note("2026-09-14")
+
+    assert "2026-09-13" in result
+    assert "08:00 기상" in result
+
+
+def test_yesterday_note_handles_missing_note(clean_daily_notes):
+    # 자정 합성 전이면 어제 일기가 아직 없다 — 그래도 프롬프트 조립은 계속돼야 한다.
+    assert llm_engine._yesterday_note("2026-09-14") == llm_engine.YESTERDAY_NOTE_MISSING
+
+
+def test_yesterday_note_handles_bad_date_string(clean_daily_notes):
+    # 여기서 예외가 나면 메시지 처리 전체가 죽는다.
+    assert llm_engine._yesterday_note("어제") == llm_engine.YESTERDAY_NOTE_MISSING
+
+
+async def test_process_user_message_passes_yesterday_note_into_prompt(monkeypatch, clean_daily_notes):
+    _write_daily_note("2026-09-13", "- 저녁으로 순대국밥")
+    fake_provider = _FakeProvider('{"response_text": "네!", "extracted_facts": []}')
+    monkeypatch.setattr(llm_engine, "provider", fake_provider)
+
+    await process_user_message("오늘 저녁은 파스타야", [], [], "2026-09-14")
+
+    assert "순대국밥" in fake_provider.last_prompt
+
+
+def test_recent_comparable_skips_section_headings(clean_daily_notes):
+    # 실제 볼트로 확인한 회귀: 일기에는 "## 🍱 점심" 같은 시간대 섹션 제목이 항상 있어서,
+    # 거르지 않으면 내용 대신 제목이 먼저 걸려 "지난번 점심은 점심이셨네요"가 된다.
+    _write_daily_note(
+        "2026-09-13",
+        "---\ndate: 2026-09-13\n---\n\n## 🍱 점심\n- 점심 식사로 어제 먹고 남은 치킨을 먹음.",
+    )
+
+    hint = llm_engine._recent_comparable(["점심으로 순대국밥"], "2026-09-14")
+
+    assert "치킨" in hint
+    assert "🍱" not in hint
+
+
+def test_is_comparable_line_rejects_headings_and_stubs():
+    assert llm_engine._is_comparable_line("- 점심 식사로 어제 먹고 남은 치킨을 먹음.")
+    assert not llm_engine._is_comparable_line("## 🍱 점심")
+    assert not llm_engine._is_comparable_line("# 2026-09-13 일과 기록")
+    assert not llm_engine._is_comparable_line("---")
+    assert not llm_engine._is_comparable_line("- 점심.")

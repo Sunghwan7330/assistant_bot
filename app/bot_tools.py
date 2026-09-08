@@ -13,8 +13,13 @@ tool-use 루프가 안 끊긴다.
 """
 from typing import Any, Dict
 
+from app.logger import logger
 from app.obsidian_writer import read_daily_note, search_daily_notes
 from app.wiki_reader import read_wiki_page, search_wiki_content
+
+# 로그 한 줄에 남길 도구 결과 미리보기 길이. 위키 페이지 전문이 그대로 들어오면
+# 로그 파일이 대화 내용으로 뒤덮이므로 앞부분만 남긴다.
+_RESULT_PREVIEW_CHARS = 120
 
 # Claude의 input_schema, Gemini의 parameters_json_schema 둘 다 이 JSON Schema
 # 형식을 그대로 받아들인다.
@@ -115,6 +120,23 @@ def _search_memory(keyword: str) -> str:
 
 
 def execute_tool(name: str, args: Dict[str, Any]) -> str:
+    """
+    도구 호출 한 건을 실행하고 결과 문자열을 돌려준다. 실행은 _dispatch가 하고 여기서는
+    로그만 씌운다.
+
+    로그가 필요한 이유: 도구 호출은 LLM이 프롬프트 안에서 알아서 결정하는 일이라
+    바깥에서는 보이지 않는다. 로깅이 없던 동안에는 세 도구가 실제로 쓰이긴 하는지,
+    어떤 키워드로 검색해서 뭘 찾았는지(혹은 못 찾았는지)를 로그로 확인할 방법이 전혀
+    없어서, tool-use 관련 프롬프트를 고쳐도 효과를 판정할 수 없었다.
+    """
+    result = _dispatch(name, args)
+    preview = result[:_RESULT_PREVIEW_CHARS].replace("\n", " ")
+    suffix = "…" if len(result) > _RESULT_PREVIEW_CHARS else ""
+    logger.info(f"[Tool] {name}({args}) -> {len(result)}자: {preview}{suffix}")
+    return result
+
+
+def _dispatch(name: str, args: Dict[str, Any]) -> str:
     try:
         if name == "read_daily_note":
             content = read_daily_note(args["date"])

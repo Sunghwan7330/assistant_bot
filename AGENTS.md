@@ -61,8 +61,8 @@ Message flow (`app/bot.py:handle_message`):
    transient provider failure (Gemini `503` etc.) before falling back: `process_user_message` 1
    retry after 3s (it's on the path a user is actively waiting on a reply for, so the backoff stays
    short), the other two 5s/15s (2 retries, 3 attempts total) since nothing is blocked on them in
-   real time — `evaluate_proactive_checkin` runs from a scheduler job and just skips that check-in
-   on total failure, `generate_daily_note_markdown` falls back to a bare fact list (added after two
+   real time — `evaluate_proactive_checkin` returns `failed: True` on total failure so the scheduler
+   can retry it once (see the check-in bullet below), `generate_daily_note_markdown` falls back to a bare fact list (added after two
    consecutive midnight runs hit Gemini `503` and silently produced degraded notes). In all three,
    the retry wait is `await asyncio.sleep(...)` and the (synchronous) provider call itself runs via
    `asyncio.to_thread(...)`, so neither the normal call nor a multi-attempt retry blocks the bot's
@@ -220,7 +220,12 @@ Things a fresh read of the individual files won't make obvious:
   (bounded by `max_rounds`, default 3) calling `execute_tool` and feeding the result back until the
   model returns final text. `execute_tool` never raises — a failure becomes a text result the model
   can react to (e.g. "그 날짜엔 기록이 없습니다"), because a raised exception would break the loop with
-  no way to recover. The file access itself lives in `app/obsidian_writer.py`/`app/wiki_reader.py` next to the
+  no way to recover. `execute_tool` is a thin logging wrapper over `_dispatch`, and that log line is
+  the **only** way to see tool use at all: whether the model calls a tool is decided inside the
+  prompt, so with no logging there was no way to tell if the three tools were ever used in
+  production, let alone whether a change to their `TOOL_SPECS` descriptions helped. Results are
+  truncated to `_RESULT_PREVIEW_CHARS` in the log — a wiki page or daily note printed in full would
+  bury `app.log` under diary content. The file access itself lives in `app/obsidian_writer.py`/`app/wiki_reader.py` next to the
   other file-access functions, not in `app/bot_tools.py` — that file only holds the schema and the
   dispatch (plus `_search_memory`, the one piece of logic that genuinely spans both modules; see the
   next bullet). The two path-taking tools reject path-traversal-ish input (`read_daily_note` via a
@@ -267,6 +272,39 @@ Things a fresh read of the individual files won't make obvious:
   topics into `{missing_topics}` so the model picks one to mention instead of repeating a generic
   invitation — each entry is gated on an hour, because saying "no dinner logged" at 09:00 is both
   obvious and the forbidden "asking about a future plan".
+- **`_missing_coverage` and `_recent_comparable` are deliberate opposites, and the second one is
+  what actually pulls feelings out.** Naming an empty slot gets one more fact back; measured over
+  2026-08-13~09-13, only **1 of 175** user messages contained any 감정·소감 word at all, and only
+  **10 of 256** bot messages contained a comparison ("지난번/평소/…만에") even though the persona has
+  demanded them all along — the rule was there, the *data* to compare against was not.
+  `_recent_comparable(today_facts, date_str)` fills that in: for each `CHECKIN_COVERAGE` topic that
+  today's facts **already** cover, it searches Daily Notes for the specific keyword that matched
+  (so "데드리프트" looks up deadlift records, not generic "운동") and hands the check-in the most
+  recent *earlier* line as `{last_comparable}`. A difference like "지난주엔 8세트, 오늘은 7세트"
+  can't be answered with another fact, so the reply comes back as a feeling. Two filters are
+  load-bearing: notes dated `>= date_str` are skipped (a retroactive edit can leave today's or a
+  later note already written), and `_is_comparable_line` drops headings/frontmatter — every note has
+  `## 🍱 점심`, so without it a "점심" lookup returns the *section title* and the bot says "지난번
+  점심은 점심이셨네요" (this actually came out of the first dry run against the real vault). The
+  emotion topic itself is excluded via `COMPARABLE_EXCLUDED`: comparing feelings turns into
+  "지난번엔 뿌듯하셨는데", which pressures rather than invites.
+- **`process_user_message` gets yesterday's note verbatim (`_yesterday_note`), and that is not
+  redundant with the wiki profile.** `나.md` is a months-long synthesis — it says the user usually
+  wakes at 07:30–07:40 on weekdays, so it can catch "평소와 다르다" but never "어제와 다르다"; and
+  the wiki only rebuilds at 02:00, so yesterday is often not in it at all. One Daily Note is ~600
+  bytes, which is why this is the cheap fix for the comparison problem on the conversation side (the
+  check-in side is `_recent_comparable`). Missing note (before midnight synthesis) or a malformed
+  `date_str` both degrade to `YESTERDAY_NOTE_MISSING` rather than raising — this runs while
+  assembling the prompt for a message the user is waiting on.
+- **A failed check-in is retried once, 20 minutes later.** `evaluate_proactive_checkin` marks total
+  failure with `failed: True` so `run_proactive_checkin_job` can tell "the LLM decided not to speak"
+  (normal, and by far the common case) from "the LLM never answered". The in-function retries
+  (5s/15s) only clear a momentary `503`; a network outage lasting minutes kills all three attempts
+  the same way, which is how the **first ever** 22:30 회고 check-in died on 2026-09-13 (DNS
+  resolution failure ×3) — and that slot is the only one all day that asks how the day felt.
+  The retry job carries `is_retry=True` so a second failure just logs and stops; without that flag a
+  long outage would grow a 20-minute job chain all night. Nothing is said to the user either way —
+  a check-in is the bot's own initiative, so a missed one is not a broken promise.
 - **Prompts are data, not code.** `app/prompts/*.md` are loaded at runtime (`config.get_prompt`) and
   filled in with a trivial `{placeholder}` string-replace (`llm_engine.render_template` — not
   Jinja, no escaping, no conditionals). To change bot behavior/tone/output format, edit the `.md`

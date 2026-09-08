@@ -376,3 +376,78 @@ async def test_midnight_job_followup_failure_does_not_look_like_a_failed_note(mo
 
     assert any("# 일기 본문" in s for s in sends)
     assert notified == []  # 일기 자체는 성공했으므로 오류 알림은 없어야 한다
+
+
+# ---------------------------------------------------------------------------
+# 체크인 판단 실패 시 재시도
+# ---------------------------------------------------------------------------
+
+def _checkin_test_setup(monkeypatch, decision):
+    """체크인 job이 전송 단계까지 갈 수 있게 최소한만 채운 셋업."""
+    monkeypatch.setattr(scheduler, "get_today_facts", lambda d: [])
+    monkeypatch.setattr(scheduler, "get_recent_chat_logs", lambda limit=10: [])
+    monkeypatch.setattr(scheduler, "save_chat_message", lambda *a: None)
+    monkeypatch.setattr(scheduler, "save_raw_chat_log", lambda *a: None)
+    monkeypatch.setattr(scheduler, "telegram_app", SimpleNamespace(bot=AsyncMock()))
+    monkeypatch.setattr(scheduler, "target_chat_id", 999)
+
+    async def fake_eval(topic, facts, logs):
+        return decision
+
+    monkeypatch.setattr(scheduler, "evaluate_proactive_checkin", fake_eval)
+
+
+async def test_failed_checkin_schedules_one_retry(monkeypatch):
+    # 2026-09-13 22:30 회고 체크인이 DNS 오류로 통째로 사라진 사례 — 하루에 감정을
+    # 물어볼 슬롯은 그거 하나뿐이라 조용히 넘기면 안 된다.
+    _checkin_test_setup(monkeypatch, {"should_send": False, "message_to_send": "", "failed": True})
+    scheduled = []
+    monkeypatch.setattr(
+        scheduler.scheduler, "add_job", lambda *a, **kw: scheduled.append(kw)
+    )
+
+    await scheduler.run_proactive_checkin_job("하루 마무리 회고")
+
+    assert len(scheduled) == 1
+    assert scheduled[0]["kwargs"] == {"topic": "하루 마무리 회고", "is_retry": True}
+
+
+async def test_failed_retry_does_not_schedule_another(monkeypatch):
+    # 장애가 길어질 때 20분마다 자라는 job 사슬이 되면 안 된다.
+    _checkin_test_setup(monkeypatch, {"should_send": False, "message_to_send": "", "failed": True})
+    scheduled = []
+    monkeypatch.setattr(
+        scheduler.scheduler, "add_job", lambda *a, **kw: scheduled.append(kw)
+    )
+
+    await scheduler.run_proactive_checkin_job("하루 마무리 회고", is_retry=True)
+
+    assert scheduled == []
+
+
+async def test_normal_skip_does_not_schedule_retry(monkeypatch):
+    # LLM이 "지금은 말 걸 필요 없다"고 판단한 건 정상 동작이다.
+    _checkin_test_setup(monkeypatch, {"should_send": False, "message_to_send": ""})
+    scheduled = []
+    monkeypatch.setattr(
+        scheduler.scheduler, "add_job", lambda *a, **kw: scheduled.append(kw)
+    )
+
+    await scheduler.run_proactive_checkin_job("점심 식사 메뉴 확인")
+
+    assert scheduled == []
+
+
+async def test_successful_checkin_still_sends_after_retry_support(monkeypatch):
+    _checkin_test_setup(monkeypatch, {"should_send": True, "message_to_send": "점심 뭐 드셨어요?"})
+    sent = []
+
+    async def fake_send(text, parse_mode=None):
+        sent.append(text)
+
+    monkeypatch.setattr(scheduler, "_send_to_user", fake_send)
+    monkeypatch.setattr(scheduler.scheduler, "add_job", lambda *a, **kw: None)
+
+    await scheduler.run_proactive_checkin_job("점심 식사 메뉴 확인", is_retry=True)
+
+    assert sent == ["점심 뭐 드셨어요?"]
