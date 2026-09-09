@@ -362,7 +362,17 @@ Things a fresh read of the individual files won't make obvious:
     here): unparseable lines are skipped, the `(양력)`/`(음력)` marker is optional and defaults to
     solar because real entries omit it, and cross-listed duplicates (the same date and the same first
     `[[wikilink]]` appearing in both 기념일.md and 일정.md, which the wiki does on purpose) collapse to
-    one line.
+    one line. **One recurring line can also carry several entries, and `_split_recurring_entries` is
+    what pulls them apart.** 기념일.md's own header says one entry per line, but a real line reads
+    `- 11-10 (양력): [[김성훈]] 생일 · 10-19 (양력): [[정수민]] 생일 · 08-08 (양력): [[허환]] 생일`,
+    and taking only the first match broke this feature in both directions: the trailing two birthdays
+    were never returned at all (2026-10-19 itself reported "가까운 기념일 없음"), and the first one's
+    description carried `10-19 (양력):` into the prompt — a computed `D-2` label handed over with two
+    *un*computed dates beside it, which is the same shape as the lunar bug this function exists to
+    kill. A second entry counts only when it is separated from the previous description by
+    `_ENTRY_SEPARATORS`, and the first must sit right at the `- ` — descriptions are full of loose
+    numbers (`2021-04-12 별세`, `49재는 5/28 청주`), and without both guards they parse as extra
+    anniversaries, and a one-off line's `- 2026-11-22: …` tail parses as an annual one.
   - If `WIKI_DIR` doesn't exist (default `OBSIDIAN_VAULT_PATH/wiki`), these functions fall back to
     empty/default output rather than erroring — don't add directory creation for it anywhere
     (`ensure_directories()` deliberately excludes `WIKI_DIR`; this bot must never create or write

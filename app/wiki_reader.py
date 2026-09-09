@@ -42,9 +42,19 @@ _OCCASION_DESC_CHARS = 90
 # 느슨하게 읽는다 — 해석 안 되는 줄은 조용히 건너뛰고, 형식이 바뀌어도 이 모듈이
 # 예외로 죽지 않는다. 실제 파일에는 `- 11-23: ...`처럼 (양력) 표기가 빠진 줄도 있어서
 # 달력 표기는 선택값으로 두고 없으면 양력으로 본다.
-_RECURRING_LINE = re.compile(r"^\s*-\s*\**\s*(\d{1,2})-(\d{1,2})\s*\**\s*(?:\((양력|음력)\))?\s*\**\s*:\s*(.+)$")
+_RECURRING_HEAD = re.compile(r"\**\s*(\d{1,2})-(\d{1,2})\s*\**\s*(?:\((양력|음력)\))?\s*\**\s*:\s*")
 _ONEOFF_LINE = re.compile(r"^\s*-\s*(\d{4})-(\d{1,2})-(\d{1,2})\b[^:]*:\s*(.+)$")
 _WEEKDAYS = ["월", "화", "수", "목", "금", "토", "일"]
+
+# 한 줄에 반복 기념일이 여러 개 이어 붙어 있을 때 항목을 가르는 구분자.
+# 기념일.md는 한 줄 한 항목이 원칙이지만 실제 파일에는 가운뎃점으로 이어 쓴 줄이 있다:
+#   `- 11-10 (양력): [[김성훈]] 생일 · 10-19 (양력): [[정수민]] 생일 · 08-08 (양력): [[허환]] 생일`
+# 나누지 않으면 두 가지가 동시에 깨진다. (1) 뒤쪽 두 생일은 영영 잡히지 않는다
+# (실측: 2026-10-19 당일에도 "가까운 기념일 없음"이었다). (2) 더 나쁜 쪽은 앞쪽 항목의
+# 설명에 "10-19 (양력):"이 그대로 남는다는 것이다 — 계산된 D-2 라벨 옆에 계산되지 않은
+# 날짜 두 개를 같이 넘기는 꼴이라, 날짜 계산을 프롬프트에서 없애려고 만든 이 함수가
+# 오히려 LLM에게 날짜 계산거리를 되돌려준다 (음력 8/30 오답과 같은 구조).
+_ENTRY_SEPARATORS = "·;,"
 
 # 파일명 매칭(search_wiki) 대상에서 제외하는 카탈로그/메타 페이지. 개별 인물/장소/일
 # 페이지만 검색한다.
@@ -130,6 +140,50 @@ def _next_occurrence(month: int, day: int, calendar_kind: str, today: date) -> O
     return min(candidates) if candidates else None
 
 
+def _split_recurring_entries(line: str) -> List[Dict[str, Any]]:
+    """
+    `- MM-DD (양력/음력): 설명` 줄을 (월, 일, 달력, 설명) 항목 목록으로. 보통 한 줄에
+    하나지만 구분자로 여러 개를 이어 쓴 줄도 전부 나눠서 돌려준다. 반복 기념일 줄이
+    아니면 빈 목록.
+
+    두 번째 이후 항목은 앞 항목의 설명과 _ENTRY_SEPARATORS로 갈라져 있을 때만 인정한다.
+    설명 본문에도 `05-11`류 숫자가 섞여 있어서(예: "2021-04-12 별세", "49재는 5/28
+    청주"), 구분자를 요구하지 않으면 설명 한가운데를 새 항목으로 오인한다. 첫 항목이
+    줄머리(`- `)에 바로 오지 않는 줄도 같은 이유로 통째로 버린다 — 단발성 일정
+    (`- 2026-11-22: ...`)의 뒷부분이 반복 기념일로 잡히는 걸 막는 것도 이 검사다.
+    """
+    body = line.lstrip()
+    if not body.startswith("-"):
+        return []
+    body = body[1:]
+
+    heads: List[re.Match] = []
+    for match in _RECURRING_HEAD.finditer(body):
+        preceding = body[:match.start()] if not heads else body[heads[-1].end():match.start()]
+        if not heads:
+            if preceding.strip():
+                return []
+        elif not preceding.rstrip().endswith(tuple(_ENTRY_SEPARATORS)):
+            continue
+        heads.append(match)
+
+    entries = []
+    for i, match in enumerate(heads):
+        end = heads[i + 1].start() if i + 1 < len(heads) else len(body)
+        desc = body[match.end():end].rstrip().rstrip(_ENTRY_SEPARATORS).rstrip()
+        if not desc:
+            continue
+        month, day, kind = match.group(1), match.group(2), match.group(3)
+        entries.append({
+            "month": int(month),
+            "day": int(day),
+            "kind": kind or "양력",
+            "source": f"{month}-{day}",
+            "desc": desc,
+        })
+    return entries
+
+
 def _parse_occasions(today: date) -> List[Dict[str, Any]]:
     """schedule/*.md를 훑어 (양력 날짜, 설명) 목록으로. 해석 못 한 줄은 버린다."""
     schedule_dir = os.path.join(WIKI_DIR, "schedule")
@@ -145,13 +199,13 @@ def _parse_occasions(today: date) -> List[Dict[str, Any]]:
             continue
 
         for line in content.splitlines():
-            recurring = _RECURRING_LINE.match(line)
+            recurring = _split_recurring_entries(line)
             if recurring:
-                month, day, kind, desc = recurring.groups()
-                when = _next_occurrence(int(month), int(day), kind or "양력", today)
-                if when:
-                    found.append({"date": when, "desc": desc, "kind": kind or "양력",
-                                  "source": f"{month}-{day}"})
+                for entry in recurring:
+                    when = _next_occurrence(entry["month"], entry["day"], entry["kind"], today)
+                    if when:
+                        found.append({"date": when, "desc": entry["desc"],
+                                      "kind": entry["kind"], "source": entry["source"]})
                 continue
 
             oneoff = _ONEOFF_LINE.match(line)
