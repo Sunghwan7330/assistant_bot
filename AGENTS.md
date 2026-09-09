@@ -305,6 +305,22 @@ Things a fresh read of the individual files won't make obvious:
   The retry job carries `is_retry=True` so a second failure just logs and stops; without that flag a
   long outage would grow a 20-minute job chain all night. Nothing is said to the user either way —
   a check-in is the bot's own initiative, so a missed one is not a broken promise.
+- **The bot is a self-log by default, and two prompt rules exist purely to stop people being
+  flattened into props.** Measured over 2026-08-12~09-13: of 346 extracted facts only 38 (11%)
+  contained a person's name, and almost all of those were "누구와 무엇을 먹었다" — the person as a
+  companion, never the subject. The most-collected person in the whole dataset (박재오, 17 facts) has
+  a wiki page that is **17 lunch menus and nothing else**, while the richest person page in the vault
+  (최서영, 7.1KB with a career table) came entirely from the KakaoTalk import, not from this bot. Two
+  causes, both in the prompts. (1) `process_message.md`'s extraction rules had no notion of a fact
+  *about someone else*, so news like "형찬이가 KISA 가서 힘들대" survived only as one line in that
+  day's note; it now asks for a fact with **that person as the subject**, and `daily_note.md` is told
+  to keep it as its own `[[이름]]` line rather than folding it into the meal sentence — the wiki
+  compile is what later routes it to the person's page, and a companion list gives it nothing to
+  route. (2) `persona.md`'s per-activity guide listed "함께 드신 분" for meals, so every single meal
+  guide asked for a name the bot already had; it now says that re-collecting a familiar name is not
+  new information and to go one layer deeper on people who already recur. Both keep the existing
+  guardrails: don't invent what wasn't said (extended explicitly to other people's inner states),
+  and the people-guide is a suggestion that is fine to ignore, never a follow-up interrogation.
 - **Prompts are data, not code.** `app/prompts/*.md` are loaded at runtime (`config.get_prompt`) and
   filled in with a trivial `{placeholder}` string-replace (`llm_engine.render_template` — not
   Jinja, no escaping, no conditionals). To change bot behavior/tone/output format, edit the `.md`
