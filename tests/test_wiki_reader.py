@@ -382,6 +382,46 @@ def test_upcoming_occasions_ignores_unparseable_lines():
     assert result.splitlines() == [f"- D-2 (2026-09-23 수): [[차윤호]] 생일"]
 
 
+def test_upcoming_occasions_splits_multiple_entries_on_one_line():
+    # 실제 기념일.md 회귀: 동아리방 선배 셋의 생일이 가운뎃점으로 한 줄에 이어져 있다.
+    # 나누지 않으면 뒤 두 명의 생일은 영영 잡히지 않았다 (2026-10-06 당일에도 "없음").
+    _write(
+        "schedule/기념일.md",
+        "- 11-03 (양력): [[강태윤]] 생일 · 10-06 (양력): [[백시온]] 생일 "
+        "· 08-21 (양력): [[변준]] 생일 — [[동아리방]] 선배들",
+    )
+
+    assert "[[백시온]] 생일" in get_upcoming_occasions(date(2026, 10, 4))
+    assert "[[변준]] 생일" in get_upcoming_occasions(date(2026, 8, 18))
+
+    # 그리고 앞 항목의 설명에 뒤 항목의 날짜가 남아 있으면 안 된다 — 계산된 D-n 옆에
+    # 계산 안 된 날짜를 같이 넘기는 게 이 함수가 없애려던 바로 그 문제다.
+    first = get_upcoming_occasions(date(2026, 11, 1))
+    assert first == "- D-2 (2026-11-03 화): [[강태윤]] 생일"
+
+
+def test_upcoming_occasions_ignores_dates_inside_description():
+    # 설명 본문에는 날짜가 흔히 섞인다. 구분자 없이 붙은 숫자를 새 항목으로 오인하면
+    # 있지도 않은 기념일이 생긴다.
+    _write(
+        "schedule/기념일.md",
+        "- 10-08: 큰고모부 기일 — 2020-10-08 별세, 49재는 11/25 전주 (2026-09-13 확인)",
+    )
+
+    assert get_upcoming_occasions(date(2026, 9, 14)) == NO_UPCOMING_OCCASIONS
+    assert len(get_upcoming_occasions(date(2027, 10, 6)).splitlines()) == 1
+
+
+def test_upcoming_occasions_does_not_read_oneoff_line_as_recurring():
+    # `- 2026-11-15: ...`의 뒷부분("11-15: ...")이 반복 기념일로도 잡히면
+    # 같은 일정이 매년 반복되는 것으로 중복 등록된다.
+    _write("schedule/일정.md", "- 2026-11-15: [[문태오]] 결혼식")
+
+    result = get_upcoming_occasions(date(2026, 11, 13))
+
+    assert result.splitlines() == ["- D-2 (2026-11-15 일): [[문태오]] 결혼식"]
+
+
 def test_upcoming_occasions_truncates_long_description():
     _write("schedule/일정.md", "- 2026-09-16 (수): " + "아주 긴 설명 " * 30)
 
