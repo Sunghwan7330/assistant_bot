@@ -271,7 +271,12 @@ Things a fresh read of the individual files won't make obvious:
   silently turns the branch off. `_missing_coverage(today_facts, now)` names the day's still-empty
   topics into `{missing_topics}` so the model picks one to mention instead of repeating a generic
   invitation — each entry is gated on an hour, because saying "no dinner logged" at 09:00 is both
-  obvious and the forbidden "asking about a future plan".
+  obvious and the forbidden "asking about a future plan". The keywords are matched as plain
+  substrings, so **a one-syllable keyword is a bug waiting to happen**: `"술"` used to sit in the
+  dinner row and matched 기술/예술/수술/미술, and this user talks about 개발·AI constantly — one
+  "기술" would mark dinner as already logged (killing the 20:30 slot's only real subject) and hand
+  `_recent_comparable` a nonsense pairing like `저녁 식사("술"): … 기술 …`. It is spelled out as
+  술자리/음주/맥주/소주/반주 now; keep new keywords at two syllables or more.
 - **`_missing_coverage` and `_recent_comparable` are deliberate opposites, and the second one is
   what actually pulls feelings out.** Naming an empty slot gets one more fact back; measured over
   2026-08-13~09-13, only **1 of 175** user messages contained any 감정·소감 word at all, and only
