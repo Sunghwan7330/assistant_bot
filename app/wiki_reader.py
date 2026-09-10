@@ -267,7 +267,12 @@ def get_upcoming_occasions(today: Optional[date] = None,
         # 같은 날짜에 같은 사람이 두 번 나오면 위키가 일부러 교차 등재한 것이다
         # (기념일.md의 "11-23 교제 기념일"과 일정.md의 "11-23 12주년"이 그 예 —
         # 후자에 "[[기념일]]에도 등재"라고 적혀 있다). 먼저 읽힌 쪽만 남긴다.
-        key = (when, _first_wikilink(desc))
+        #
+        # 위키링크가 없으면 설명 자체를 키로 쓴다. 링크 없음을 빈 문자열로 두면 같은
+        # 날짜의 서로 다른 항목이 전부 한 키로 뭉쳐 뒤엣것이 조용히 사라진다 —
+        # 기념일.md의 기일 6건 중 3건(큰이모, 외할머니, 02-28 작은아빠)이 링크가 없어서
+        # 실재하는 위험이고, 없어진 쪽은 로그에도 남지 않아 알아챌 방법이 없다.
+        key = (when, _first_wikilink(desc) or desc)
         if key in seen:
             continue
         seen.add(key)

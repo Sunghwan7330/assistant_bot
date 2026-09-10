@@ -367,6 +367,18 @@ def test_upcoming_occasions_dedupes_cross_listed_entry():
     assert len(result.splitlines()) == 1
 
 
+def test_upcoming_occasions_keeps_distinct_same_day_entries_without_wikilinks():
+    # 기일 항목에는 위키링크가 없는 줄이 많다 (큰이모, 외할머니, 작은아빠 등).
+    # 링크 없음을 하나의 키로 뭉치면 같은 날짜의 다른 항목이 조용히 사라진다.
+    _write("schedule/기념일.md", "- 12-14: 외할머니 기일\n- 12-14: 작은할아버지 기일")
+
+    result = get_upcoming_occasions(date(2026, 12, 12))
+
+    assert len(result.splitlines()) == 2
+    assert "외할머니 기일" in result
+    assert "작은할아버지 기일" in result
+
+
 def test_upcoming_occasions_ignores_unparseable_lines():
     # 형식은 위키 쪽 소유라, 해석 못 하는 줄이 섞여도 죽지 않고 건너뛰어야 한다.
     _write(
