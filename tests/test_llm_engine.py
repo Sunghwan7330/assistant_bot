@@ -468,6 +468,24 @@ def test_missing_coverage_lists_evening_topics_at_night():
     assert "오늘의 기분·소감" in hint
 
 
+def test_missing_coverage_does_not_read_technology_as_drinking():
+    # "술" 한 글자를 키워드로 두면 기술/예술/수술에 걸린다. 이 사용자는 개발·AI
+    # 이야기를 자주 하므로, 저녁을 안 먹은 날에도 저녁이 기록된 것으로 오판했다.
+    hint = llm_engine._missing_coverage(
+        ["AI 비서 토이프로젝트 기술 검토를 함"], datetime(2026, 9, 14, 22, 30)
+    )
+
+    assert "저녁 식사" in hint
+
+
+def test_missing_coverage_still_counts_real_drinking_words():
+    hint = llm_engine._missing_coverage(
+        ["퇴근 후 팀원들과 술자리"], datetime(2026, 9, 14, 22, 30)
+    )
+
+    assert "저녁 식사" not in hint
+
+
 def test_missing_coverage_counts_emotion_facts_as_covered():
     hint = llm_engine._missing_coverage(
         ["오랜만의 등산이라 개운했음"], datetime(2026, 9, 14, 23, 0)
