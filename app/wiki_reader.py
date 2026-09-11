@@ -227,6 +227,13 @@ def _clean_occasion_desc(raw: str) -> str:
         return desc
     # 자를 때 단어 중간에서 끊기지 않게 마지막 공백까지만 남기고, 잘렸음을 표시한다.
     cut = desc[:_OCCASION_DESC_CHARS].rsplit(" ", 1)[0]
+    # 자른 자리가 [[위키링크]] 한가운데면 "[[박부"처럼 열린 채로 프롬프트에 남는다.
+    # 반쪽짜리 이름은 없는 사람 이름처럼 읽히므로, 닫히지 않은 링크는 통째로 버린다
+    # (없는 `]]`를 채워 넣으면 우리가 이름을 지어내는 꼴이라 그건 하지 않는다).
+    if cut.count("[[") > cut.count("]]"):
+        trimmed = cut[:cut.rfind("[[")].rstrip()
+        if trimmed:  # 설명이 링크 하나로 시작하는 경우까지 통째로 날리지는 않는다
+            cut = trimmed
     return f"{cut}…"
 
 

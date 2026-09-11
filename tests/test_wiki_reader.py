@@ -441,3 +441,15 @@ def test_upcoming_occasions_truncates_long_description():
 
     assert len(line) < 140
     assert line.endswith("…")
+
+
+def test_upcoming_occasions_does_not_truncate_inside_a_wikilink():
+    # 90자 경계가 [[이름]] 한가운데 떨어지면 "[[박부"처럼 열린 링크가 남는다.
+    # 반쪽 이름은 없는 사람 이름처럼 읽히므로 통째로 잘려야 한다.
+    _write("schedule/일정.md", "- 2026-09-16 (수): " + "긴 설명 " * 21 + "[[박부영]]과 저녁")
+
+    line = get_upcoming_occasions(date(2026, 9, 14)).splitlines()[0]
+
+    assert line.count("[[") == line.count("]]")
+    assert "[[박부" not in line
+    assert line.endswith("…")
