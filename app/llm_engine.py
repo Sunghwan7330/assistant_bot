@@ -242,6 +242,15 @@ def _is_comparable_line(line: str) -> bool:
     return len(stripped.lstrip("-*> ").strip()) >= _MIN_COMPARABLE_LINE_CHARS
 
 
+def _is_weekday_str(date_str: str) -> bool:
+    """YYYY-MM-DD가 평일(월~금)인지. 실패하면(형식이 깨졌으면) 평일로 취급해
+    필터를 무력화하지 않는다 — 비교 후보를 아예 못 찾는 쪽이 잘못 비교하는 쪽보다 낫다."""
+    try:
+        return datetime.strptime(date_str, "%Y-%m-%d").weekday() < 5
+    except ValueError:
+        return True
+
+
 def _recent_comparable(today_facts: List[str], date_str: str) -> str:
     """
     오늘 기록에 **이미 들어온** 활동의 '직전 기록'을 지난 일기에서 찾아 한 줄씩 돌려준다.
@@ -255,11 +264,18 @@ def _recent_comparable(today_facts: List[str], date_str: str) -> str:
     오늘 fact에 "데드리프트"가 있으면 '운동'이 아니라 "데드리프트"로 찾으므로, 종목이
     같은 기록만 비교 대상이 된다.
 
+    평일/주말이 다른 기록끼리는 비교하지 않는다 — 2026-09-14(월) 12:30 점심 체크인이
+    "7:40 기상"을 오늘보다 하루 전 평일이 아니라 09-13(일, 08:00 기상)과 비교해 "20분
+    일찍"이라고 말했는데, 실제로는 평소와 같은 평일 기상 시각이라 사용자가 직접 정정해야
+    했다. 이 사용자는 평일 기상 패턴(위키 프로필: 07:30~07:40)이 주말과 다르므로, 같은
+    성격의 날끼리만 견줘야 "며칠 전보다 일렀다/늦었다"는 말이 의미가 있다.
+
     시각 게이트는 없다 — 이미 기록된 것만 다루므로 "아직 안 한 일을 미리 묻는" 위험이
     애초에 없다.
     """
     joined = " ".join(today_facts)
     lines: List[str] = []
+    today_is_weekday = _is_weekday_str(date_str)
 
     for name, _after_hour, keywords in CHECKIN_COVERAGE:
         if name in COMPARABLE_EXCLUDED:
@@ -271,6 +287,8 @@ def _recent_comparable(today_facts: List[str], date_str: str) -> str:
         for hit in search_daily_notes(matched, max_results=_COMPARABLE_SEARCH_LIMIT):
             # 오늘(그리고 소급 갱신 중이면 그 이후) 일기는 비교 대상이 아니다.
             if hit["date"] >= date_str or not _is_comparable_line(hit["line"]):
+                continue
+            if _is_weekday_str(hit["date"]) != today_is_weekday:
                 continue
             lines.append(f"- {name}(\"{matched}\"): {hit['date']} 일기 — {hit['line']}")
             break
