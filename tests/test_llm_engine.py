@@ -629,6 +629,27 @@ def test_recent_comparable_caps_number_of_topics(clean_daily_notes):
     assert len(hint.splitlines()) == llm_engine.MAX_COMPARABLE_TOPICS
 
 
+def test_recent_comparable_skips_weekend_when_today_is_weekday(clean_daily_notes):
+    # 2026-09-14(월)이 오늘. 09-13은 일요일 기록이라 평일 기상 패턴과 견주면 안 되고,
+    # 09-07(월)이 진짜 비교 대상이어야 한다. 실제로 주말 기록과 비교돼 "20분 일찍
+    # 기상하셨다"는 오답이 나갔던 적이 있다 — 평소와 같은 평일 기상 시각이었을 뿐이다.
+    _write_daily_note("2026-09-13", "- **08:00** 기상.")
+    _write_daily_note("2026-09-07", "- **07:40** 기상.")
+
+    hint = llm_engine._recent_comparable(["07:40 기상"], "2026-09-14")
+
+    assert "2026-09-07" in hint
+    assert "2026-09-13" not in hint
+
+
+def test_recent_comparable_no_comparable_when_only_mismatched_day_type_exists(clean_daily_notes):
+    _write_daily_note("2026-09-13", "- **08:00** 기상.")  # 일요일뿐, 평일 기록 없음
+
+    hint = llm_engine._recent_comparable(["07:40 기상"], "2026-09-14")
+
+    assert hint == llm_engine.NO_COMPARABLE
+
+
 async def test_evaluate_proactive_checkin_passes_comparable_into_prompt(monkeypatch):
     fake_provider = _FakeProvider('{"should_send": false, "message_to_send": ""}')
     monkeypatch.setattr(llm_engine, "provider", fake_provider)
@@ -700,9 +721,10 @@ async def test_process_user_message_passes_yesterday_note_into_prompt(monkeypatc
 def test_recent_comparable_skips_section_headings(clean_daily_notes):
     # 실제 볼트로 확인한 회귀: 일기에는 "## 🍱 점심" 같은 시간대 섹션 제목이 항상 있어서,
     # 거르지 않으면 내용 대신 제목이 먼저 걸려 "지난번 점심은 점심이셨네요"가 된다.
+    # 09-10(목)로 둔다 — 오늘(09-14, 월)과 같은 평일이어야 평일/주말 필터에 걸리지 않는다.
     _write_daily_note(
-        "2026-09-13",
-        "---\ndate: 2026-09-13\n---\n\n## 🍱 점심\n- 점심 식사로 어제 먹고 남은 치킨을 먹음.",
+        "2026-09-10",
+        "---\ndate: 2026-09-10\n---\n\n## 🍱 점심\n- 점심 식사로 어제 먹고 남은 치킨을 먹음.",
     )
 
     hint = llm_engine._recent_comparable(["점심으로 순대국밥"], "2026-09-14")
