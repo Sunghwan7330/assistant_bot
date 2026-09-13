@@ -629,6 +629,36 @@ def test_recent_comparable_caps_number_of_topics(clean_daily_notes):
     assert len(hint.splitlines()) == llm_engine.MAX_COMPARABLE_TOPICS
 
 
+def test_facts_by_recent_days_includes_past_days_for_retroactive_edits(monkeypatch):
+    # 소급 기록의 사각지대: 과거 날짜를 고칠 때 모델이 그 날짜에 이미 뭐가 있는지
+    # 봐야 중복을 피할 수 있다. 2026-09-15에 9/14 점심을 다시 말하자 전날 저장된
+    # fact가 표현만 바뀐 채 또 쌓였던 회귀.
+    stored = {
+        "2026-09-14": ["점심으로 담미온에서 순대국을 먹음"],
+        "2026-09-12": ["검단산 등산을 다녀옴"],
+    }
+    monkeypatch.setattr(llm_engine, "get_today_facts", lambda d: stored.get(d, []))
+
+    summary = llm_engine._facts_by_recent_days(["07:40 기상"], "2026-09-15")
+
+    assert "[2026-09-15 (오늘)]" in summary
+    assert "07:40 기상" in summary
+    assert "[2026-09-14]" in summary and "순대국" in summary
+    assert "[2026-09-12]" in summary and "검단산" in summary
+    # 기록이 없는 날은 빈 칸을 만들지 않는다.
+    assert "[2026-09-13]" not in summary
+
+
+def test_facts_by_recent_days_survives_malformed_date(monkeypatch):
+    # 프롬프트 조립 중이라 여기서 예외가 나면 사용자가 기다리는 응답이 통째로 죽는다.
+    monkeypatch.setattr(llm_engine, "get_today_facts", lambda d: ["절대 안 불림"])
+
+    summary = llm_engine._facts_by_recent_days(["오늘 fact"], "어제")
+
+    assert "오늘 fact" in summary
+    assert "절대 안 불림" not in summary
+
+
 def test_recent_comparable_skips_weekend_when_today_is_weekday(clean_daily_notes):
     # 2026-09-14(월)이 오늘. 09-13은 일요일 기록이라 평일 기상 패턴과 견주면 안 되고,
     # 09-07(월)이 진짜 비교 대상이어야 한다. 실제로 주말 기록과 비교돼 "20분 일찍

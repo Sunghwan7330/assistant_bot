@@ -15,6 +15,7 @@ from datetime import datetime, timedelta
 from typing import Any, Awaitable, Callable, Dict, List, Sequence, TypeVar
 
 from app.config import get_prompt
+from app.database import get_today_facts
 from app.logger import logger
 from app.obsidian_writer import DailyNote, read_daily_note, search_daily_notes
 from app.wiki_reader import (
@@ -66,6 +67,10 @@ NO_COMPARABLE = "없음 (오늘 기록과 견줄 지난 기록을 찾지 못했�
 _MIN_COMPARABLE_LINE_CHARS = 10
 
 YESTERDAY_NOTE_MISSING = "(어제 일기가 아직 없습니다.)"
+
+# 대화 처리 프롬프트에 오늘과 함께 넣어줄 과거 날짜 수. 소급 기록은 "어제/그저께 뭐
+# 했었지"가 대부분이라 3일이면 닿는다. 하루 fact는 10~20개 수준이라 비용도 작다.
+RETRO_FACT_DAYS = 3
 
 # 재시도 간격(초). 시도 횟수는 len(delays) + 1이다.
 # 사용자가 실시간으로 답을 기다리는 경로라 짧게 한 번만 — 503 한 번에 바로 "오류
@@ -196,6 +201,37 @@ def render_template(template_str: str, **kwargs) -> str:
 
 def _format_facts(today_facts: List[str], empty_label: str) -> str:
     return "\n".join(f"- {f}" for f in today_facts) if today_facts else empty_label
+
+
+def _facts_by_recent_days(today_facts: List[str], date_str: str) -> str:
+    """
+    오늘 것에 더해 최근 며칠치 fact를 날짜별로 묶어 돌려준다. 대화 처리 프롬프트에만
+    쓴다 — 체크인/일기 합성은 언제나 특정 하루만 다루므로 오늘 것이면 충분하다.
+
+    오늘 것만 넣던 시절 소급 기록(target_date가 과거)이 사각지대였다. 모델은 그 과거
+    날짜에 이미 무엇이 적혀 있는지 볼 수가 없으니 "이미 있는 사실은 다시 뽑지 마라"는
+    규칙이 비교할 대상 자체가 없었다. 2026-09-15 09:16에 사용자가 9/14 점심을 다시
+    이야기하자, 전날 이미 저장돼 있던 fact들이 표현만 바뀐 채 그대로 또 저장됐다
+    (`…와 함께 담미온에서` -> `점심으로 …와 '담미온'에서`). 저장측 중복 체크는 완전
+    일치라 이런 재서술을 걸러내지 못하므로, 애초에 모델이 보고 피하게 하는 쪽이 맞다.
+
+    target_date를 정하는 것도 같은 LLM 호출이라 "그 날짜의 fact만 골라 넣기"는 닭과
+    달걀이다. 그래서 최근 며칠을 한꺼번에 넣고 모델이 해당 날짜 칸을 보게 한다.
+    """
+    sections = [f"[{date_str} (오늘)]\n{_format_facts(today_facts, '- (없음)')}"]
+
+    try:
+        today = datetime.strptime(date_str, "%Y-%m-%d")
+    except ValueError:
+        return sections[0]
+
+    for delta in range(1, RETRO_FACT_DAYS + 1):
+        past = (today - timedelta(days=delta)).strftime("%Y-%m-%d")
+        past_facts = get_today_facts(past)
+        if past_facts:
+            sections.append(f"[{past}]\n{_format_facts(past_facts, '- (없음)')}")
+
+    return "\n\n".join(sections)
 
 
 def _format_recent_history(chat_history: List[Dict[str, Any]], limit: int = 6) -> str:
@@ -367,7 +403,7 @@ async def process_user_message(
         current_time=now.strftime("%Y-%m-%d %H:%M:%S"),
         current_date=date_str,
         weekday=WEEKDAY_NAMES[now.weekday()],
-        facts_summary=_format_facts(today_facts, "없음"),
+        facts_summary=_facts_by_recent_days(today_facts, date_str),
         recent_history=_format_recent_history(chat_history),
         user_text=user_text,
         yesterday_note=_yesterday_note(date_str),
