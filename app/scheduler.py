@@ -19,7 +19,9 @@ from app.database import (
     get_today_chat_logs,
     save_chat_message,
     get_due_reminders,
-    mark_reminder_sent
+    mark_reminder_sent,
+    get_job_last_run_date,
+    mark_job_run
 )
 from app.llm_engine import evaluate_proactive_checkin, generate_daily_note_markdown
 from app.obsidian_writer import save_daily_note_if_not_downgrade, save_raw_chat_log
@@ -29,6 +31,12 @@ from app.logger import logger, notify_error
 
 DATE_FORMAT = "%Y-%m-%d"
 TIMESTAMP_FORMAT = "%Y-%m-%d %H:%M:%S"
+
+# job_runs에 남기는 위키 점검의 이름. 재시작 보정이 "오늘 이미 돌았는지"를 이걸로 본다.
+WIKI_HEALTH_JOB = "wiki_health_check"
+# 보정 실행을 얼마나 미룰지. init_scheduler가 아직 진행 중이라(텔레그램 app 준비 전)
+# 곧바로 돌리면 _can_send()가 False로 나와 점검이 그대로 스킵된다.
+WIKI_HEALTH_CATCHUP_DELAY_SEC = 30
 
 # 자정 일기 뒤에 따로 보내는 한 줄. 소급 수정 경로(과거 날짜를 말하면 그 날 일기가
 # 다시 합성된다)는 진작 있었는데 사용자에게는 그 존재가 보이지 않았다. 일기를 막 읽은
@@ -117,6 +125,46 @@ def _register_jobs() -> None:
 
     # 4. 알림 큐 폴링 (1분마다)
     scheduler.add_job(check_pending_reminders_job, 'interval', minutes=1, name="check_reminders")
+
+    # 5. 재시작으로 건너뛴 오늘치 위키 점검 보정 (아래 _schedule_wiki_health_catchup 참고)
+    _schedule_wiki_health_catchup()
+
+
+def _schedule_wiki_health_catchup() -> None:
+    """
+    점검 시각이 이미 지났는데 오늘 점검이 아직 안 돌았으면, 잠시 뒤 한 번 돌게 한다.
+
+    APScheduler의 cron은 프로세스가 죽어 있는 동안 지나간 실행을 나중에 메워주지
+    않는다(메모리 jobstore라 밀린 실행 자체가 남지 않는다). 그래서 09:05를 걸친
+    재시작 한 번이면 그날 위키 점검이 통째로 사라진다 — 하필 그게 가장 필요한 날일
+    수 있다. 2026-09-15가 정확히 그랬다: 볼트의 02:00 compile이 429("session limit")로
+    통째로 실패했는데, 봇이 09:13에 시작하는 바람에 09:05 점검이 실행되지 않아
+    아무도 알림을 못 받았다. 침묵 실패를 잡으라고 만든 점검이 침묵으로 스킵된 것이다.
+
+    "오늘 이미 돌았는지"는 DB(job_runs)에 남긴다 — 프로세스 메모리에 두면 하루에
+    여러 번 재시작할 때마다 같은 경고가 반복된다.
+
+    바로 부르지 않고 몇 초 뒤로 미루는 이유는 이 함수가 scheduler.start() 전에
+    동기적으로 불리기 때문이다. 점검은 telegram_app이 준비된 뒤에 돌아야 한다.
+    """
+    now = datetime.now()
+    check_time = now.replace(
+        hour=WIKI_HEALTH_CHECK["hour"], minute=WIKI_HEALTH_CHECK["minute"], second=0, microsecond=0
+    )
+    if now < check_time:
+        return  # 아직 오늘 점검 시각 전이라 정규 cron이 알아서 돈다
+
+    today = now.strftime(DATE_FORMAT)
+    if get_job_last_run_date(WIKI_HEALTH_JOB) == today:
+        return  # 오늘 이미 돌았다
+
+    logger.info(f"[Wiki Health]: 오늘 {check_time.strftime('%H:%M')} 점검을 건너뛴 상태로 시작됨 — 잠시 후 보정 실행.")
+    scheduler.add_job(
+        run_wiki_health_check_job,
+        'date',
+        run_date=now + timedelta(seconds=WIKI_HEALTH_CATCHUP_DELAY_SEC),
+        name="wiki_health_catchup"
+    )
 
 
 def init_scheduler(app: Application) -> None:
@@ -310,12 +358,17 @@ async def run_wiki_health_check_job():
         message = check_wiki_health()
         if not message:
             logger.info("[Wiki Health]: 위키 갱신 상태 정상.")
+            mark_job_run(WIKI_HEALTH_JOB, datetime.now().strftime(DATE_FORMAT))
             return
 
         # LLM이 만든 문구가 아니라 우리가 만든 문구지만, compile 로그의 원문 에러 메시지가
         # 그대로 섞여 들어오므로(마크다운 특수문자 포함 가능) 평문으로 보낸다.
         await _send_to_user(message, parse_mode=None)
         save_chat_message("bot", message)
+        # 다른 job과 같은 이유로 전송이 끝난 뒤에 기록한다 — 전송이 실패하면
+        # _send_to_user가 예외를 올리고, 오늘 점검은 안 돈 것으로 남아 다음 재시작 때
+        # 보정 대상이 된다.
+        mark_job_run(WIKI_HEALTH_JOB, datetime.now().strftime(DATE_FORMAT))
         logger.warning(f"[Wiki Health]: 이상 감지, 사용자에게 알림 — {message.splitlines()[2]}")
     except Exception as e:
         await notify_error(telegram_app, target_chat_id, f"Wiki Health Check Job Error: {e}")
