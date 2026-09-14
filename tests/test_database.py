@@ -15,6 +15,8 @@ from app.database import (
     get_due_reminders,
     get_pending_reminders,
     init_db,
+    get_job_last_run_date,
+    mark_job_run,
     mark_reminder_sent,
     normalize_reminder_time,
 )
@@ -178,3 +180,32 @@ def test_init_db_adds_cancelled_at_to_a_pre_existing_table(tmp_path, monkeypatch
     init_db()  # 두 번째 호출에서 "duplicate column name" 나면 안 된다
 
     assert get_pending_reminders()[0]["content"] == "기존 알림"  # 기존 행도 그대로 남는다
+
+
+def test_job_run_date_is_recorded_and_overwritten():
+    # 하루 한 번짜리 job이 오늘 이미 돌았는지 판단하는 근거. 프로세스가 죽어 있는 동안
+    # 지나간 cron을 APScheduler가 메워주지 않아서, 재시작 보정이 이 기록에 의존한다.
+    assert get_job_last_run_date("wiki_health_check") is None  # 한 번도 안 돌았으면 None
+
+    mark_job_run("wiki_health_check", "2026-09-15")
+    assert get_job_last_run_date("wiki_health_check") == "2026-09-15"
+
+    mark_job_run("wiki_health_check", "2026-09-16")  # 같은 job은 행이 늘지 않고 갱신된다
+    assert get_job_last_run_date("wiki_health_check") == "2026-09-16"
+
+    mark_job_run("다른_job", "2026-09-15")  # job별로 따로 관리된다
+    assert get_job_last_run_date("wiki_health_check") == "2026-09-16"
+
+
+def test_init_db_adds_job_runs_to_a_pre_existing_db(tmp_path, monkeypatch):
+    # job_runs도 나중에 생긴 테이블이라 운영 DB에는 없다.
+    db_path = tmp_path / "old2.db"
+    sqlite3.connect(db_path).close()
+
+    monkeypatch.setattr(database, "DB_PATH", str(db_path))
+    init_db()
+    init_db()
+
+    assert get_job_last_run_date("wiki_health_check") is None
+    mark_job_run("wiki_health_check", "2026-09-15")
+    assert get_job_last_run_date("wiki_health_check") == "2026-09-15"

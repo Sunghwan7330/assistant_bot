@@ -117,6 +117,79 @@ async def test_wiki_health_job_skips_when_no_target_chat(monkeypatch):
     assert called == []
 
 
+# --- 재시작으로 건너뛴 위키 점검 보정 -----------------------------------------
+# 2026-09-15 회귀: 볼트 compile이 429로 통째로 실패한 날, 봇이 09:13에 시작하는 바람에
+# 09:05 점검이 아예 실행되지 않아 아무도 알림을 못 받았다. APScheduler cron은 프로세스가
+# 죽어 있던 동안의 실행을 메워주지 않는다.
+
+def _catchup_jobs():
+    return [j for j in scheduler.scheduler.get_jobs() if j.name == "wiki_health_catchup"]
+
+
+def test_wiki_health_catchup_scheduled_when_restarted_after_check_time(monkeypatch):
+    monkeypatch.setattr(scheduler, "get_job_last_run_date", lambda name: None)
+    added = []
+    monkeypatch.setattr(scheduler.scheduler, "add_job", lambda *a, **k: added.append(k.get("name")))
+
+    with freeze_time("2026-09-15 09:13:02"):  # 09:05를 지나 시작
+        scheduler._schedule_wiki_health_catchup()
+
+    assert added == ["wiki_health_catchup"]
+
+
+def test_wiki_health_catchup_skipped_when_already_ran_today(monkeypatch):
+    monkeypatch.setattr(scheduler, "get_job_last_run_date", lambda name: "2026-09-15")
+    added = []
+    monkeypatch.setattr(scheduler.scheduler, "add_job", lambda *a, **k: added.append(k.get("name")))
+
+    # 하루에 여러 번 재시작해도 같은 점검이 반복되면 안 된다.
+    with freeze_time("2026-09-15 14:30:00"):
+        scheduler._schedule_wiki_health_catchup()
+
+    assert added == []
+
+
+def test_wiki_health_catchup_skipped_before_check_time(monkeypatch):
+    monkeypatch.setattr(scheduler, "get_job_last_run_date", lambda name: None)
+    added = []
+    monkeypatch.setattr(scheduler.scheduler, "add_job", lambda *a, **k: added.append(k.get("name")))
+
+    # 아직 09:05 전이면 정규 cron이 알아서 돈다.
+    with freeze_time("2026-09-15 07:00:00"):
+        scheduler._schedule_wiki_health_catchup()
+
+    assert added == []
+
+
+async def test_wiki_health_job_records_run_date(monkeypatch):
+    # 보정이 "오늘 이미 돌았다"를 알려면 점검이 끝날 때 날짜를 남겨야 한다.
+    monkeypatch.setattr(scheduler, "check_wiki_health", lambda: None)
+    monkeypatch.setattr(scheduler, "telegram_app", SimpleNamespace(bot=AsyncMock()))
+    monkeypatch.setattr(scheduler, "target_chat_id", 999)
+    marked = []
+    monkeypatch.setattr(scheduler, "mark_job_run", lambda name, date: marked.append((name, date)))
+
+    with freeze_time("2026-09-15 09:05:00"):
+        await scheduler.run_wiki_health_check_job()
+
+    assert marked == [(scheduler.WIKI_HEALTH_JOB, "2026-09-15")]
+
+
+async def test_wiki_health_job_does_not_record_when_send_fails(monkeypatch):
+    # 전송이 실패하면 오늘 점검은 안 돈 것으로 남아야 다음 재시작 때 보정 대상이 된다.
+    monkeypatch.setattr(scheduler, "check_wiki_health", lambda: "⚠️ 문제\n\n• 줄\n• 줄")
+    monkeypatch.setattr(scheduler, "telegram_app", SimpleNamespace(bot=AsyncMock()))
+    monkeypatch.setattr(scheduler, "target_chat_id", 999)
+    monkeypatch.setattr(scheduler, "_send_to_user", AsyncMock(side_effect=NetworkError("끊김")))
+    monkeypatch.setattr(scheduler, "notify_error", AsyncMock())
+    marked = []
+    monkeypatch.setattr(scheduler, "mark_job_run", lambda name, date: marked.append(name))
+
+    await scheduler.run_wiki_health_check_job()
+
+    assert marked == []
+
+
 # --- "전송 성공한 것만 기록한다" 회귀 테스트 ----------------------------------
 # 예전 순서(기록 -> 전송)에서는 전송이 실패해도 raw/에 이미 적힌 뒤였고, raw/는 위키
 # compile의 입력이라 사용자가 본 적 없는 봇 발언이 그날의 일과로 위키에 들어갔다.

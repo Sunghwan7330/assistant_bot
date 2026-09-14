@@ -79,6 +79,16 @@ def init_db() -> None:
         if "cancelled_at" not in existing:
             cursor.execute("ALTER TABLE reminders ADD COLUMN cancelled_at TEXT")
 
+        # Table 4: 하루 한 번짜리 job이 오늘 이미 돌았는지. 프로세스가 죽어 있는 동안
+        # 지나간 cron은 APScheduler가 그냥 건너뛰므로(메모리 jobstore라 밀린 실행이
+        # 남지 않는다), 재시작 때 "오늘 건 아직 안 돌았다"를 알아야 보정할 수 있다.
+        cursor.execute("""
+        CREATE TABLE IF NOT EXISTS job_runs (
+            job_name TEXT PRIMARY KEY,
+            last_run_date TEXT NOT NULL
+        )
+        """)
+
 
 # Chat Log Functions
 def save_chat_message(sender: str, message_text: str) -> None:
@@ -127,6 +137,24 @@ def get_today_facts(date_str: str) -> List[str]:
         )
         rows = cursor.fetchall()
     return [row["fact_text"] for row in rows]
+
+
+# Job Run Functions
+def get_job_last_run_date(job_name: str) -> Optional[str]:
+    """job_name이 마지막으로 완료된 날짜(YYYY-MM-DD). 한 번도 안 돌았으면 None."""
+    with _cursor() as cursor:
+        cursor.execute("SELECT last_run_date FROM job_runs WHERE job_name = ?", (job_name,))
+        row = cursor.fetchone()
+    return row["last_run_date"] if row else None
+
+
+def mark_job_run(job_name: str, date_str: str) -> None:
+    with _cursor(commit=True) as cursor:
+        cursor.execute(
+            "INSERT INTO job_runs (job_name, last_run_date) VALUES (?, ?) "
+            "ON CONFLICT(job_name) DO UPDATE SET last_run_date = excluded.last_run_date",
+            (job_name, date_str)
+        )
 
 
 # Reminder Functions
