@@ -48,6 +48,12 @@ RECENT_HISTORY_LIMIT = 12
 
 USER_FACING_ERROR = "⚠️ 죄송합니다, 요청을 처리하지 못했습니다. 잠시 후 다시 시도해 주세요."
 
+# 아래 두 문구는 Markdown으로 보내므로 명령어의 밑줄을 `\_`로 이스케이프한다.
+# 텔레그램 legacy Markdown에서 `_`는 이탤릭 시작이라, `/cancel_reminder`가 그대로
+# 들어가면 짝이 안 맞아 메시지 전체가 BadRequest로 거부된다 (2026-09-15 09:13:42
+# "Help command error: can't find end of the entity starting at byte offset 536"
+# — 그 536이 정확히 `/cancel` 뒤의 `_` 자리다). 평문으로 보내는 문구
+# (UNKNOWN_COMMAND_TEXT 등)에는 이스케이프하면 백슬래시가 그대로 보이므로 쓰지 않는다.
 WELCOME_TEXT = (
     "안녕하세요! 당신의 일상을 함께하고 기록하는 **능동형 개인 비서 봇**입니다. 😊\n\n"
     "• 평소처럼 편하게 대화하시면 됩니다.\n"
@@ -55,9 +61,9 @@ WELCOME_TEXT = (
     "• 과거 일정(\"어제 XX 만남\", \"8월 10일에 제주도 갔다옴\")을 말씀하시면 과거 일기도 업데이트됩니다.\n\n"
     "명령어 목록:\n"
     "/summary - 오늘 현재까지 수집된 일과 요약 보기\n"
-    "/make_daily_note - 지금 즉시 오늘 일기 옵시디언 생성 및 전송\n"
+    "/make\\_daily\\_note - 지금 즉시 오늘 일기 옵시디언 생성 및 전송\n"
     "/reminders - 예약된 알림 목록 보기\n"
-    "/cancel_reminder <번호> - 예약된 알림 취소\n"
+    "/cancel\\_reminder <번호> - 예약된 알림 취소\n"
     "/help - 도움말"
 )
 
@@ -67,7 +73,7 @@ HELP_TEXT = (
     "2. **과거 소급 일기**: \"어제 OO 만났어\" 라고 말하면 과거 날짜의 일기도 자동 업데이트됩니다.\n"
     "3. **과거 검색**: \"지난번에 간 식당 어디였지?\" 하고 물어보시면 LLM Wiki와 과거 일기를 검색해 드립니다.\n"
     "4. **스마트 알림**: \"내일 3시에 미팅 알림해줘\" 라고 말해보세요. "
-    "예약된 알림은 /reminders 로 확인하고 /cancel_reminder 로 취소합니다.\n\n"
+    "예약된 알림은 /reminders 로 확인하고 /cancel\\_reminder 로 취소합니다.\n\n"
     "※ 아직 글만 읽을 수 있습니다. 사진·음성에 캡션을 달아주시면 그 캡션은 기록됩니다."
 )
 
@@ -100,6 +106,11 @@ async def reply_safely(message, text: str, parse_mode: Optional[str] = "Markdown
     실제 청크 분할/재시도 로직은 telegram_utils.send_long_message에 있다 —
     scheduler.py의 자정 일기 전송도 같은 걸 쓰므로 여기는 Message.reply_text에 맞춘
     얇은 래퍼일 뿐이다.
+
+    "유일한 통로"라고 적어놓고 정작 /start·/help·/summary·/make_daily_note의 안내
+    문구 5곳이 reply_text를 직접 부르고 있었다. 그래서 2026-09-15 09:13:42 /help가
+    Markdown 파싱 실패(BadRequest)로 평문 재전송 폴백을 타지 못하고 그대로 죽었다
+    (사용자에겐 오류 안내만 갔다). 새 문구를 보낼 때도 reply_text를 직접 쓰지 말 것.
     """
     await send_long_message(
         lambda chunk, pm: message.reply_text(chunk, parse_mode=pm),
@@ -172,12 +183,12 @@ def guarded(label: str):
 @guarded("Start command error")
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     set_target_chat_id(update.effective_chat.id)
-    await update.message.reply_text(WELCOME_TEXT, parse_mode="Markdown")
+    await reply_safely(update.message, WELCOME_TEXT)
 
 
 @guarded("Help command error")
 async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text(HELP_TEXT, parse_mode="Markdown")
+    await reply_safely(update.message, HELP_TEXT)
 
 
 @guarded("Summary command error")
@@ -186,20 +197,18 @@ async def summary_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     facts = get_today_facts(date_str)
 
     if not facts:
-        await update.message.reply_text(f"📝 **[{date_str}]** 아직 오늘 수집된 일과 정보가 없습니다.")
+        await reply_safely(update.message, f"📝 **[{date_str}]** 아직 오늘 수집된 일과 정보가 없습니다.")
         return
 
     body = "\n".join(f"• {f}" for f in facts)
-    await update.message.reply_text(
-        f"📝 **[{date_str}] 오늘 수집된 일과 정보**:\n\n{body}", parse_mode="Markdown"
-    )
+    await reply_safely(update.message, f"📝 **[{date_str}] 오늘 수집된 일과 정보**:\n\n{body}")
 
 
 @guarded("Make daily note error")
 async def make_daily_note_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     date_str = datetime.now().strftime(DATE_FORMAT)
 
-    await update.message.reply_text("✍️ 오늘 일기를 옵시디언 문서로 합성 중입니다...")
+    await reply_safely(update.message, "✍️ 오늘 일기를 옵시디언 문서로 합성 중입니다...", parse_mode=None)
 
     note = await generate_daily_note_markdown(
         date_str, get_today_facts(date_str), get_today_chat_logs(date_str)
