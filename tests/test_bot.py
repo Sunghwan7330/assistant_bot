@@ -10,6 +10,7 @@ handle_message가 그 결과들을 올바르게 엮어내는지에 집중한다.
 from unittest.mock import AsyncMock
 
 import os
+import re
 import pytest
 from freezegun import freeze_time
 from telegram.error import Conflict, NetworkError
@@ -208,6 +209,29 @@ async def test_reply_safely_forwards_to_message_reply_text():
     await bot.reply_safely(message, "안녕하세요")
 
     message.reply_text.assert_awaited_once_with("안녕하세요", parse_mode="Markdown")
+
+
+async def test_markdown_texts_have_balanced_underscores():
+    # 텔레그램 legacy Markdown에서 `_`는 이탤릭 시작이라 짝이 안 맞으면 메시지 전체가
+    # BadRequest로 거부된다. 2026-09-15 09:13:42 /help가 `/cancel_reminder`의 밑줄
+    # 하나 때문에 그렇게 죽었다. Markdown으로 보내는 문구만 대상이다.
+    for name, text in (("WELCOME_TEXT", bot.WELCOME_TEXT), ("HELP_TEXT", bot.HELP_TEXT)):
+        unescaped = len(re.findall(r"(?<!\\)_", text))
+        assert unescaped % 2 == 0, f"{name}에 이스케이프되지 않은 `_`가 홀수 개 ({unescaped})"
+        assert text.count("**") % 2 == 0, f"{name}의 `**` 짝이 맞지 않음"
+
+
+async def test_help_and_start_go_through_reply_safely(monkeypatch):
+    # 이 두 핸들러는 reply_text를 직접 불러서 파싱 실패 시 평문 재전송 폴백을 못 탔다.
+    monkeypatch.setattr(bot, "ALLOWED_TELEGRAM_USER_ID", "")
+    sent = []
+    monkeypatch.setattr(bot, "reply_safely", AsyncMock(side_effect=lambda m, t, **k: sent.append(t)))
+    monkeypatch.setattr(bot, "set_target_chat_id", lambda _: None)
+
+    await bot.help_command(_FakeUpdate("/help"), _FakeContext())
+    await bot.start_command(_FakeUpdate("/start"), _FakeContext())
+
+    assert sent == [bot.HELP_TEXT, bot.WELCOME_TEXT]
 
 
 async def test_reply_safely_retries_after_network_error_then_succeeds(monkeypatch):
