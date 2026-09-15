@@ -3,6 +3,7 @@ target_chat_id 기본값 로직 회귀 테스트. 재기동 직후 target_chat_i
 남아있어서 능동형 알림/자정 일기 전송이 스킵되던 실제 프로덕션 버그
 (scheduler.py의 _default_target_chat_id 도입 배경)를 다시 잡아내기 위함.
 """
+import sqlite3
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -159,6 +160,23 @@ def test_wiki_health_catchup_skipped_before_check_time(monkeypatch):
         scheduler._schedule_wiki_health_catchup()
 
     assert added == []
+
+
+def test_wiki_health_catchup_survives_db_failure(monkeypatch):
+    # 이 함수는 post_init(init_scheduler) 경로에서 동기적으로 불린다 — PTB의 __run()은
+    # post_init 주변에 KeyboardInterrupt/SystemExit 말고는 아무 except도 두지 않으므로,
+    # get_job_last_run_date()가 예외를 내면(sqlite "database is locked" 등) 봇이 폴링을
+    # 시작하기도 전에 통째로 죽는다. 이번 재시작의 보정만 건너뛰고 살아남아야 한다.
+    def _boom(name):
+        raise sqlite3.OperationalError("database is locked")
+    monkeypatch.setattr(scheduler, "get_job_last_run_date", _boom)
+    added = []
+    monkeypatch.setattr(scheduler.scheduler, "add_job", lambda *a, **k: added.append(k.get("name")))
+
+    with freeze_time("2026-09-15 09:13:02"):  # 09:05를 지나 시작
+        scheduler._schedule_wiki_health_catchup()  # 예외 없이 반환해야 한다
+
+    assert added == []  # 조회를 못 했으니 이번엔 보정도 걸지 않는다
 
 
 async def test_wiki_health_job_records_run_date(monkeypatch):

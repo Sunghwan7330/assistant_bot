@@ -155,7 +155,17 @@ def _schedule_wiki_health_catchup() -> None:
         return  # 아직 오늘 점검 시각 전이라 정규 cron이 알아서 돈다
 
     today = now.strftime(DATE_FORMAT)
-    if get_job_last_run_date(WIKI_HEALTH_JOB) == today:
+    try:
+        already_ran_today = get_job_last_run_date(WIKI_HEALTH_JOB) == today
+    except Exception as e:
+        # 이 함수는 post_init(init_scheduler) 경로에서 동기적으로 불린다 — PTB의
+        # __run()은 post_init 주변에 KeyboardInterrupt/SystemExit 말고는 아무
+        # except도 두지 않으므로, 여기서 예외가 새면(sqlite "database is locked" 등)
+        # 봇이 폴링을 시작하기도 전에 통째로 죽는다. DB 조회 하나 실패했다고 봇을
+        # 못 띄우느니 이번 재시작의 보정만 건너뛴다 — 정규 09:05 cron은 그대로 산다.
+        logger.warning(f"[Wiki Health]: 오늘 점검 실행 여부 조회 실패, 보정을 건너뜀: {e}")
+        return
+    if already_ran_today:
         return  # 오늘 이미 돌았다
 
     logger.info(f"[Wiki Health]: 오늘 {check_time.strftime('%H:%M')} 점검을 건너뛴 상태로 시작됨 — 잠시 후 보정 실행.")
