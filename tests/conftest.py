@@ -46,6 +46,7 @@ def _clean_db():
     conn.execute("DELETE FROM chat_logs")
     conn.execute("DELETE FROM today_facts")
     conn.execute("DELETE FROM reminders")
+    conn.execute("DELETE FROM job_runs")
     conn.commit()
     conn.close()
     yield
