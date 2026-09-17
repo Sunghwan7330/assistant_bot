@@ -144,8 +144,13 @@ def _schedule_wiki_health_catchup() -> None:
     "오늘 이미 돌았는지"는 DB(job_runs)에 남긴다 — 프로세스 메모리에 두면 하루에
     여러 번 재시작할 때마다 같은 경고가 반복된다.
 
-    바로 부르지 않고 몇 초 뒤로 미루는 이유는 이 함수가 scheduler.start() 전에
-    동기적으로 불리기 때문이다. 점검은 telegram_app이 준비된 뒤에 돌아야 한다.
+    바로 실행하지 않고 job으로 등록만 하는 이유: 이 함수는 scheduler.start() 전에
+    동기적으로 불리므로, 여기서 직접 실행해도 아직 돌아가는 이벤트 루프가 없다
+    (telegram_app 자체는 이미 준비돼 있다 — init_scheduler 첫 줄에서 바로 설정된다).
+    몇 초 뒤로 미루는 건 시작 직후 순간에 바로 쏘지 않게 하는 여유일 뿐이고,
+    ALLOWED_TELEGRAM_USER_ID가 비어 target_chat_id가 없는 경우는 이 지연과
+    무관하게 실행 시점에 run_wiki_health_check_job() 자신의 _can_send() 체크로
+    매번 스킵된다.
     """
     now = datetime.now()
     check_time = now.replace(
