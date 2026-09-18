@@ -379,11 +379,14 @@ async def run_wiki_health_check_job():
         # LLM이 만든 문구가 아니라 우리가 만든 문구지만, compile 로그의 원문 에러 메시지가
         # 그대로 섞여 들어오므로(마크다운 특수문자 포함 가능) 평문으로 보낸다.
         await _send_to_user(message, parse_mode=None)
-        save_chat_message("bot", message)
-        # 다른 job과 같은 이유로 전송이 끝난 뒤에 기록한다 — 전송이 실패하면
-        # _send_to_user가 예외를 올리고, 오늘 점검은 안 돈 것으로 남아 다음 재시작 때
-        # 보정 대상이 된다.
+        # 전송 바로 다음, 다른 기록보다 먼저 돌았다고 표시한다 — 다른 job들과 같은
+        # "전송 -> 완료 표시 -> 나머지 기록" 순서다(check_pending_reminders_job 참고).
+        # save_chat_message가 실패해도 사용자는 이미 알림을 받았으니, 그 순서가
+        # 반대였다면 재시작 때 오늘 점검이 "안 돈 것"으로 남아 같은 알림이 또
+        # 발송됐을 것이다. _send_to_user가 실패하면 여기까지 오지 않으므로
+        # mark_job_run 자체는 여전히 안 불리고, 다음 재시작 때 보정 대상이 된다.
         mark_job_run(WIKI_HEALTH_JOB, datetime.now().strftime(DATE_FORMAT))
+        save_chat_message("bot", message)
         logger.warning(f"[Wiki Health]: 이상 감지, 사용자에게 알림 — {message.splitlines()[2]}")
     except Exception as e:
         await notify_error(telegram_app, target_chat_id, f"Wiki Health Check Job Error: {e}")
