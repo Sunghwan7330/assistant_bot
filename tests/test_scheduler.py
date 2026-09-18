@@ -208,6 +208,28 @@ async def test_wiki_health_job_does_not_record_when_send_fails(monkeypatch):
     assert marked == []
 
 
+async def test_wiki_health_job_marks_run_even_if_chat_log_save_fails(monkeypatch):
+    # 순서는 "전송 -> 완료 표시 -> 나머지 기록"이어야 한다. 전송이 성공한 뒤
+    # save_chat_message가 실패해도 사용자는 이미 알림을 받았으니 오늘 점검은
+    # "돈 것"으로 남아야 한다 — 순서가 반대였다면 재시작 때 job_runs가 여전히
+    # 어제 날짜라 다음 보정이 똑같은 알림을 또 보냈을 것이다.
+    def _boom(*a):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(scheduler, "check_wiki_health", lambda: "⚠️ 문제\n\n• 줄\n• 줄")
+    monkeypatch.setattr(scheduler, "telegram_app", SimpleNamespace(bot=AsyncMock()))
+    monkeypatch.setattr(scheduler, "target_chat_id", 999)
+    monkeypatch.setattr(scheduler, "save_chat_message", _boom)
+    monkeypatch.setattr(scheduler, "notify_error", AsyncMock())
+    marked = []
+    monkeypatch.setattr(scheduler, "mark_job_run", lambda name, date: marked.append((name, date)))
+
+    with freeze_time("2026-09-15 09:05:00"):
+        await scheduler.run_wiki_health_check_job()  # save_chat_message 실패를 삼키고 끝나야 한다
+
+    assert marked == [(scheduler.WIKI_HEALTH_JOB, "2026-09-15")]
+
+
 # --- "전송 성공한 것만 기록한다" 회귀 테스트 ----------------------------------
 # 예전 순서(기록 -> 전송)에서는 전송이 실패해도 raw/에 이미 적힌 뒤였고, raw/는 위키
 # compile의 입력이라 사용자가 본 적 없는 봇 발언이 그날의 일과로 위키에 들어갔다.
