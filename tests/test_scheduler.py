@@ -130,12 +130,16 @@ def _catchup_jobs():
 def test_wiki_health_catchup_scheduled_when_restarted_after_check_time(monkeypatch):
     monkeypatch.setattr(scheduler, "get_job_last_run_date", lambda name: None)
     added = []
-    monkeypatch.setattr(scheduler.scheduler, "add_job", lambda *a, **k: added.append(k.get("name")))
+    monkeypatch.setattr(scheduler.scheduler, "add_job", lambda *a, **k: added.append(k))
 
     with freeze_time("2026-09-15 09:13:02"):  # 09:05를 지나 시작
         scheduler._schedule_wiki_health_catchup()
 
-    assert added == ["wiki_health_catchup"]
+    assert [k.get("name") for k in added] == ["wiki_health_catchup"]
+    # 보정 job은 스케줄링 시점(오늘)의 날짜를 target_date로 못 박아 넘겨야 한다 —
+    # 안 그러면 실행이 자정을 넘길 때 mark_job_run이 엉뚱한 날짜를 기록한다
+    # (test_wiki_health_job_records_scheduled_date_not_execution_time_across_midnight 참고).
+    assert added[0]["kwargs"] == {"target_date": "2026-09-15"}
 
 
 def test_wiki_health_catchup_skipped_when_already_ran_today(monkeypatch):
@@ -189,6 +193,24 @@ async def test_wiki_health_job_records_run_date(monkeypatch):
 
     with freeze_time("2026-09-15 09:05:00"):
         await scheduler.run_wiki_health_check_job()
+
+    assert marked == [(scheduler.WIKI_HEALTH_JOB, "2026-09-15")]
+
+
+async def test_wiki_health_job_records_scheduled_date_not_execution_time_across_midnight(monkeypatch):
+    # 23:59:45에 재시작 -> 30초 뒤 보정이 다음날 00:00:15에 실행되는 경우. target_date
+    # 없이 datetime.now()로 기록하면 원래 보정하려던 날짜는 "안 돈 것"으로 영영 남고,
+    # 대신 다음날 날짜가 "이미 돌았다"로 잘못 찍혀 그날의 진짜 09:05 점검이 재시작과
+    # 겹치면 스킵될 수 있다 — target_date를 넘기면 실행 시각과 무관하게 의도한
+    # 날짜가 기록돼야 한다.
+    monkeypatch.setattr(scheduler, "check_wiki_health", lambda: None)
+    monkeypatch.setattr(scheduler, "telegram_app", SimpleNamespace(bot=AsyncMock()))
+    monkeypatch.setattr(scheduler, "target_chat_id", 999)
+    marked = []
+    monkeypatch.setattr(scheduler, "mark_job_run", lambda name, date: marked.append((name, date)))
+
+    with freeze_time("2026-09-16 00:00:15"):  # 실제 실행 시각은 이미 다음날
+        await scheduler.run_wiki_health_check_job(target_date="2026-09-15")  # 보정 대상 날짜
 
     assert marked == [(scheduler.WIKI_HEALTH_JOB, "2026-09-15")]
 

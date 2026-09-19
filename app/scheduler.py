@@ -178,6 +178,7 @@ def _schedule_wiki_health_catchup() -> None:
         run_wiki_health_check_job,
         'date',
         run_date=now + timedelta(seconds=WIKI_HEALTH_CATCHUP_DELAY_SEC),
+        kwargs={"target_date": today},
         name="wiki_health_catchup"
     )
 
@@ -353,10 +354,19 @@ async def run_midnight_daily_note_job():
 # Job 3. 위키 갱신 점검
 # ---------------------------------------------------------------------------
 
-async def run_wiki_health_check_job():
+async def run_wiki_health_check_job(target_date: Optional[str] = None):
     """
     위키가 갱신되고 있는지 하루 한 번 확인하고, 문제가 있으면 알린다. 판단 로직은
     wiki_health.check_wiki_health에 있고 여기서는 전달만 한다.
+
+    target_date: job_runs에 "이 날짜 점검이 돌았다"고 남길 날짜(YYYY-MM-DD). 정규
+    09:05 cron은 넘기지 않는다 — 실행 시각이 곧 그 날짜라 datetime.now()로 충분하다.
+    _schedule_wiki_health_catchup의 보정 job은 스케줄링 시점에 결정한 날짜를 여기로
+    넘긴다 — 이 job이 몇 초 뒤 자정을 걸쳐 다음날로 넘어가서 실행되면 datetime.now()가
+    가리키는 날짜가 애초에 보정하려던 날짜와 달라지기 때문이다. 예: 23:59:45 재시작 →
+    30초 뒤 보정이 00:00:15에 실행 — target_date 없이 기록하면 하루 전 날짜의 점검은
+    "여전히 안 돈 것"으로 영영 남고, 대신 다음날 날짜가 "이미 돌았다"로 기록돼 그날
+    09:05의 진짜 점검이 재시작과 겹칠 경우 스킵될 수 있다.
 
     체크인/알림과 달리 save_raw_chat_log를 **일부러 호출하지 않는다** — raw/는 위키
     compile의 입력이라, 여기에 "위키 compile이 실패했다"는 메시지를 남기면 그 다음
@@ -369,11 +379,13 @@ async def run_wiki_health_check_job():
         logger.info("[Wiki Health]: Target chat_id not set yet. Skipping check.")
         return
 
+    date_str = target_date or datetime.now().strftime(DATE_FORMAT)
+
     try:
         message = check_wiki_health()
         if not message:
             logger.info("[Wiki Health]: 위키 갱신 상태 정상.")
-            mark_job_run(WIKI_HEALTH_JOB, datetime.now().strftime(DATE_FORMAT))
+            mark_job_run(WIKI_HEALTH_JOB, date_str)
             return
 
         # LLM이 만든 문구가 아니라 우리가 만든 문구지만, compile 로그의 원문 에러 메시지가
@@ -385,7 +397,7 @@ async def run_wiki_health_check_job():
         # 반대였다면 재시작 때 오늘 점검이 "안 돈 것"으로 남아 같은 알림이 또
         # 발송됐을 것이다. _send_to_user가 실패하면 여기까지 오지 않으므로
         # mark_job_run 자체는 여전히 안 불리고, 다음 재시작 때 보정 대상이 된다.
-        mark_job_run(WIKI_HEALTH_JOB, datetime.now().strftime(DATE_FORMAT))
+        mark_job_run(WIKI_HEALTH_JOB, date_str)
         save_chat_message("bot", message)
         logger.warning(f"[Wiki Health]: 이상 감지, 사용자에게 알림 — {message.splitlines()[2]}")
     except Exception as e:
