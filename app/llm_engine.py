@@ -235,7 +235,12 @@ def _facts_by_recent_days(today_facts: List[str], date_str: str) -> str:
 
 
 def _format_recent_history(chat_history: List[Dict[str, Any]], limit: int = 6) -> str:
-    return "\n".join(f"{h['sender']}: {h['message_text']}" for h in chat_history[-limit:])
+    """
+    타임스탬프를 반드시 남긴다 — 이게 없으면 어젯밤에 답 없이 끝난 메시지가 방금 오간
+    대화처럼 보여서, 다음날 체크인이 그걸 살아있는 스레드로 착각해 이어받는 문제가 있었다
+    (예: 22:30 회고 질문에 답이 없었는데 다음날 09:00 체크인이 같은 질문을 반복).
+    """
+    return "\n".join(f"[{h['timestamp']}] {h['sender']}: {h['message_text']}" for h in chat_history[-limit:])
 
 
 def _format_full_history(chat_history: List[Dict[str, Any]]) -> str:
