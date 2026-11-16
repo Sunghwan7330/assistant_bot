@@ -23,8 +23,22 @@ OBSIDIAN_VAULT_PATH = os.getenv("OBSIDIAN_VAULT_PATH", "/home/chak1212/obsidian_
 WIKI_DIR = os.getenv("WIKI_DIR", os.path.join(OBSIDIAN_VAULT_PATH, "wiki"))
 # 볼트의 02:00 cron이 남기는 위키 compile 로그. wiki_health.py가 읽기만 한다.
 COMPILE_LOG_DIR = os.getenv("COMPILE_LOG_DIR", os.path.join(OBSIDIAN_VAULT_PATH, ".compile-logs"))
-DB_PATH = os.getenv("DB_PATH", "assistant.db")
-LOG_DIR = os.getenv("LOG_DIR", "logs")
+
+
+def _root_relative(path: str) -> str:
+    """
+    상대경로를 실행 위치(cwd)가 아니라 레포 루트 기준으로 푼다.
+
+    예전엔 cwd 기준이었다. crontab의 `*/10 * * * * .../bot.sh start`는 $HOME에서
+    돌기 때문에, 2026-10-17 봇이 한 번 죽은 뒤 cron이 다시 띄운 봇은 ~/assistant.db와
+    ~/logs를 새로 만들어 썼다 — 그 전 두 달치 대화·fact는 레포의 assistant.db에 남은
+    채로 6주 넘게 둘로 갈라져 있었다(2026-12-01에 발견해 하나로 합침).
+    """
+    return path if os.path.isabs(path) else str(PROJECT_ROOT / path)
+
+
+DB_PATH = _root_relative(os.getenv("DB_PATH", "assistant.db"))
+LOG_DIR = _root_relative(os.getenv("LOG_DIR", "logs"))
 NOTIFY_ERRORS_TO_TELEGRAM = os.getenv("NOTIFY_ERRORS_TO_TELEGRAM", "false").lower() == "true"
 
 PROMPTS_DIR = Path(__file__).resolve().parent / "prompts"
