@@ -36,9 +36,13 @@ which is what `bot.sh` runs and what its PID-identity check greps for. Prompts m
 `app/prompts/`, so `config.PROMPTS_DIR` is package-relative, while `.env` stays at the repo root and
 `config.PROJECT_ROOT` (`Path(__file__).resolve().parent.parent`) is what points at it — anything else
 that needs a repo-root-relative path should use that constant rather than walking up from `__file__`
-again. `DB_PATH`/`LOG_DIR` defaults are still *cwd*-relative, not root-relative, so the bot must be
-started from the repo root (`bot.sh` is invoked there); that predates the package move and didn't
-change with it.
+again. A *relative* `DB_PATH`/`LOG_DIR` (the defaults, and what `.env` uses) is resolved against
+`PROJECT_ROOT` by `config._root_relative`, **not** against the cwd. It used to be cwd-relative, and
+the crontab entry `*/10 * * * * .../bot.sh start` runs from `$HOME`: when the bot died on
+2026-10-17 cron restarted it there, and it silently started a fresh `~/assistant.db` and `~/logs/`
+while two months of history stayed in the repo's `assistant.db` — split for six weeks until
+2026-12-01, when the two were merged back (no overlapping rows: repo ≤ 10-17 09:27, home ≥ 10-17
+12:30). Don't reintroduce a cwd-relative path anywhere.
 
 Message flow (`app/bot.py:handle_message`):
 1. Every incoming message is saved verbatim to two places: the `chat_logs` SQLite table and
