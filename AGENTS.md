@@ -204,8 +204,9 @@ Things a fresh read of the individual files won't make obvious:
   the strength of these log lines alone — check for an actual second process first.
 
 - **The LLM provider is swappable, and `app/llm_engine.py` doesn't know which one is active.**
-  `llm_providers.get_provider()` picks `GeminiProvider` or `ClaudeProvider` based on `LLM_PROVIDER`
-  (`"gemini"` default, `"claude"` the alternative) and is called once at `llm_engine` import time
+  `llm_providers.get_provider()` picks `GeminiProvider`, `ClaudeProvider` or `ClaudeCliProvider`
+  based on `LLM_PROVIDER` (`"gemini"` default, `"claude"` = Anthropic API, `"claude_cli"` = local
+  `claude -p` on the subscription login — see the next bullet) and is called once at `llm_engine` import time
   into the module-level `provider`. Both classes expose the same interface — `.available` (bool),
   `.generate_text(prompt, json_mode=False) -> str`, and `.generate_with_tools(prompt, tools,
   tool_executor, max_rounds=3) -> str` — so every LLM call site in `app/llm_engine.py` is
@@ -215,6 +216,37 @@ Things a fresh read of the individual files won't make obvious:
   "respond with JSON" instruction plus `clean_json_text()`'s code-fence stripping. Adding a third
   provider means adding one more class with that interface and one more branch in `get_provider()`
   — nothing else changes.
+- **`ClaudeCliProvider` (`LLM_PROVIDER=claude_cli`) runs `claude -p` as a plain model backend —
+  no skills, no CLAUDE.md, no user settings.** The prompt is the same one `llm_engine` builds for
+  every provider, sent on **stdin** (passing it as an argument with stdin left open makes the CLI
+  wait 3s for input — measured). User/project settings, MCP discovery and session persistence are
+  all off and the CLI runs in an empty fixed workdir under the system temp dir, because run from the
+  repo it would load this AGENTS.md into the bot's context. Four things are load-bearing:
+  (1) **`ANTHROPIC_API_KEY` is stripped from the child env** — the bot has it from `.env`, and with
+  it set the CLI authenticates with the API key instead of the subscription (that key had zero
+  credit when this was built, so every call would 400). `--bare` can't be used for the same reason:
+  it reads only `ANTHROPIC_API_KEY`, never OAuth. (2) **Success is decided by the JSON result's
+  `is_error`/`subtype`, never the exit code** — `claude -p` exits 0 on API errors like the 429
+  "session limit" that killed the 2026-09-12 wiki compile, with the error sentence in `result`.
+  Taken as text, that sentence would come back from `generate_daily_note_markdown` as a non-fallback
+  note and overwrite a real one; `_parse_cli_result` raises `ClaudeCliError` instead so
+  `_with_retries` and the existing fallbacks work unchanged. (3) **Tools go through
+  `app/mcp_tool_server.py`, a hand-rolled stdio MCP server** (no `mcp` dependency — it only needs
+  `initialize`/`tools/list`/`tools/call`/`ping`) that serves `bot_tools.TOOL_SPECS` via
+  `execute_tool`, so the wiki-first search, path validation and `[Tool]` log lines are exactly the
+  same as with the API providers; the CLI gets `--tools ""` (no built-in Bash/Read/Edit at all) and
+  an `--allowedTools` list of only the passed tool names. The `tool_executor` argument is therefore
+  accepted but not called — execution happens in the server process. `--max-turns` (hidden flag,
+  but works) enforces `max_rounds`; unlike the API providers, exceeding it is an error
+  (`error_max_turns`), not "return the last text". (4) **The MCP server is a second process writing
+  the same `app.log`, so it swaps the `TimedRotatingFileHandler` for a plain `FileHandler`.** A
+  rotating handler in a short-lived process that writes first after midnight rotates `app.log` to
+  `app.log.<yesterday>`, and the bot's own rotation then deletes that name as "already exists" — a
+  whole day of log gone. Only the long-lived bot process rotates. (It also gets the bot's resolved
+  `OBSIDIAN_VAULT_PATH`/`WIKI_DIR`/`LOG_DIR` via env so it reads exactly what the bot reads.) Under
+  cron, `claude` is not on `PATH`; `_resolve_cli_path` falls back to `~/.local/bin/claude`. Measured 2026-12-01: ~1.3s CLI startup overhead, ~4.3s for
+  a real 14k-token `process_message` prompt on Sonnet, ~6–7s with one tool round-trip. All usage
+  counts against the same subscription limit as the 02:00 wiki compile and interactive Claude Code.
 - **`process_user_message` uses real multi-turn tool use, not just injected context.** `app/bot_tools.py`
   declares three tools (`read_daily_note(date)`, `read_wiki_page(path)`, `search_memory(keyword)`) in
   one provider-neutral JSON Schema-ish spec (`TOOL_SPECS`) that both providers translate to their own
