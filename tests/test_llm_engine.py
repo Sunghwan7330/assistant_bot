@@ -802,3 +802,28 @@ async def test_process_user_message_passes_upcoming_occasions(monkeypatch, clean
     await process_user_message("어머니 생신이 언제야?", [], [], "2026-08-26")
 
     assert "2026-08-31" in fake_provider.last_prompt
+
+
+async def test_daily_note_falls_back_when_claude_cli_reports_error_with_exit_zero(monkeypatch):
+    # claude -p는 429(사용량 한도)에도 exit 0으로 끝나고 오류 문장을 result에 담는다.
+    # 그 문장이 is_fallback=False 일기로 돌아오면 save_daily_note_if_not_downgrade가
+    # 막지 못하고 멀쩡한 기존 일기를 덮어쓴다 — 반드시 폴백이어야 한다.
+    import json
+    import subprocess
+    from app import llm_providers
+
+    def fake_run(cmd, **kwargs):
+        out = json.dumps({"type": "result", "subtype": "success", "is_error": True,
+                          "api_error_status": 429, "result": "You've hit your session limit"})
+        return subprocess.CompletedProcess(cmd, 0, out, "")
+
+    monkeypatch.setattr(llm_providers.subprocess, "run", fake_run)
+    cli_provider = llm_providers.ClaudeCliProvider.__new__(llm_providers.ClaudeCliProvider)
+    cli_provider._cli_path = "/fake/claude"
+    monkeypatch.setattr(llm_engine, "provider", cli_provider)
+    monkeypatch.setattr(llm_engine.asyncio, "sleep", _no_op_async_sleep)
+
+    result = await generate_daily_note_markdown("2026-08-19", ["사실1"], [])
+
+    assert result.is_fallback is True
+    assert "session limit" not in result.markdown

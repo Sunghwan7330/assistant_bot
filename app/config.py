@@ -15,8 +15,15 @@ GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.6-flash")
 ANTHROPIC_API_KEY = os.getenv("ANTHROPIC_API_KEY", "")
 CLAUDE_MODEL = os.getenv("CLAUDE_MODEL", "claude-sonnet-5")
-# "gemini" 또는 "claude" — llm_providers.get_provider()가 이 값으로 프로바이더를 고른다.
+# "gemini", "claude"(API), "claude_cli"(Claude Code CLI, 구독 인증) —
+# llm_providers.get_provider()가 이 값으로 프로바이더를 고른다.
 LLM_PROVIDER = os.getenv("LLM_PROVIDER", "gemini").strip().lower()
+# LLM_PROVIDER=claude_cli 전용. 경로가 PATH에 없으면 ~/.local/bin/claude(공식
+# 설치 위치)도 찾아본다 — cron/systemd로 띄우면 PATH에 그게 없을 수 있다.
+CLAUDE_CLI_PATH = os.getenv("CLAUDE_CLI_PATH", "claude")
+CLAUDE_CLI_MODEL = os.getenv("CLAUDE_CLI_MODEL", "") or CLAUDE_MODEL
+# 한 번의 CLI 호출(도구 왕복 포함)이 이 시간(초)을 넘기면 프로세스를 죽이고 실패로 친다.
+CLAUDE_CLI_TIMEOUT = float(os.getenv("CLAUDE_CLI_TIMEOUT", "90"))
 OBSIDIAN_VAULT_PATH = os.getenv("OBSIDIAN_VAULT_PATH", "/home/chak1212/obsidian_vault")
 # 별도의 LLM Wiki 프로젝트가 관리하는 지식베이스. 이 봇은 읽기만 하고 절대 쓰지
 # 않는다 (ensure_directories()에 WIKI_DIR을 넣지 않는 것도 그래서 의도적임).

@@ -178,3 +178,134 @@ def test_gemini_generate_with_tools_executes_tool_then_returns_final_text():
     assert result == '{"response_text": "확인함"}'
     assert executed == [("read_daily_note", {"date": "2026-08-15"})]
     assert len(fake_client.models.calls) == 2
+
+
+# ---- Claude Code CLI (claude -p) ----
+
+import json
+import subprocess
+
+import pytest
+
+from app.llm_providers import ClaudeCliError, ClaudeCliProvider
+
+
+def _cli_output(result="응답", is_error=False, subtype="success", **extra):
+    return json.dumps({"type": "result", "subtype": subtype, "is_error": is_error,
+                       "result": result, "num_turns": 1, **extra}, ensure_ascii=False)
+
+
+class _FakeRun:
+    """subprocess.run 대체 — 받은 인자를 기록하고 정해둔 CompletedProcess를 돌려준다."""
+
+    def __init__(self, stdout="", returncode=0, stderr="", raise_timeout=False):
+        self.stdout, self.returncode, self.stderr = stdout, returncode, stderr
+        self.raise_timeout = raise_timeout
+        self.cmd = None
+        self.kwargs = None
+
+    def __call__(self, cmd, **kwargs):
+        self.cmd, self.kwargs = cmd, kwargs
+        if self.raise_timeout:
+            raise subprocess.TimeoutExpired(cmd, kwargs.get("timeout"))
+        return subprocess.CompletedProcess(cmd, self.returncode, self.stdout, self.stderr)
+
+    def arg_after(self, flag):
+        return self.cmd[self.cmd.index(flag) + 1]
+
+
+def _cli_provider(monkeypatch, fake_run):
+    monkeypatch.setattr(llm_providers.subprocess, "run", fake_run)
+    provider = ClaudeCliProvider.__new__(ClaudeCliProvider)
+    provider._cli_path = "/fake/claude"
+    return provider
+
+
+def test_get_provider_returns_claude_cli_when_configured(monkeypatch):
+    monkeypatch.setattr(llm_providers, "LLM_PROVIDER", "claude_cli")
+    assert isinstance(get_provider(), ClaudeCliProvider)
+
+
+def test_claude_cli_provider_unavailable_when_binary_missing(monkeypatch, tmp_path):
+    monkeypatch.setattr(llm_providers, "CLAUDE_CLI_PATH", "claude")
+    monkeypatch.setattr(llm_providers.shutil, "which", lambda _: None)
+    monkeypatch.setattr(llm_providers.Path, "home", lambda: tmp_path)
+    assert ClaudeCliProvider().available is False
+
+
+def test_claude_cli_provider_finds_default_install_location_outside_path(monkeypatch, tmp_path):
+    # cron/systemd로 띄우면 PATH에 ~/.local/bin이 없을 수 있다.
+    binary = tmp_path / ".local" / "bin" / "claude"
+    binary.parent.mkdir(parents=True)
+    binary.write_text("#!/bin/sh\n")
+    binary.chmod(0o755)
+    monkeypatch.setattr(llm_providers, "CLAUDE_CLI_PATH", "claude")
+    monkeypatch.setattr(llm_providers.shutil, "which", lambda _: None)
+    monkeypatch.setattr(llm_providers.Path, "home", lambda: tmp_path)
+    provider = ClaudeCliProvider()
+    assert provider.available is True
+    assert provider._cli_path == str(binary)
+
+
+def test_claude_cli_generate_text_sends_prompt_on_stdin_without_api_key(monkeypatch):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-should-not-leak")
+    fake_run = _FakeRun(stdout=_cli_output("일기 본문"))
+    provider = _cli_provider(monkeypatch, fake_run)
+
+    assert provider.generate_text("프롬프트 원문") == "일기 본문"
+
+    # 인자로 넘기고 stdin을 열어두면 CLI가 3초간 입력을 기다린다.
+    assert fake_run.kwargs["input"] == "프롬프트 원문"
+    assert "프롬프트 원문" not in fake_run.cmd
+    # 키가 남아 있으면 CLI가 구독 대신 API 키로 인증한다.
+    assert "ANTHROPIC_API_KEY" not in fake_run.kwargs["env"]
+    assert fake_run.kwargs["timeout"] == llm_providers.CLAUDE_CLI_TIMEOUT
+    assert fake_run.arg_after("--output-format") == "json"
+    assert fake_run.arg_after("--tools") == ""
+    assert fake_run.arg_after("--setting-sources") == ""
+    assert "--no-session-persistence" in fake_run.cmd
+    assert "--strict-mcp-config" in fake_run.cmd
+    # 레포 안에서 돌면 AGENTS.md가 봇 컨텍스트에 섞인다.
+    assert fake_run.kwargs["cwd"] != str(llm_providers.PROJECT_ROOT)
+
+
+def test_claude_cli_error_with_exit_code_zero_raises(monkeypatch):
+    # claude -p는 429 같은 API 오류에도 exit 0으로 끝난다. 이걸 성공으로 받으면
+    # 오류 문장이 정상 일기로 저장돼 기존 일기를 덮어쓴다.
+    fake_run = _FakeRun(stdout=_cli_output("You've hit your session limit", is_error=True,
+                                           subtype="success", api_error_status=429))
+    provider = _cli_provider(monkeypatch, fake_run)
+    with pytest.raises(ClaudeCliError, match="429"):
+        provider.generate_text("p")
+
+
+@pytest.mark.parametrize("fake_run", [
+    _FakeRun(stdout=_cli_output("", subtype="error_max_turns"), returncode=1),
+    _FakeRun(stdout="", returncode=1, stderr="Invalid API key"),
+    _FakeRun(stdout="not json at all"),
+    _FakeRun(raise_timeout=True),
+])
+def test_claude_cli_failures_raise(monkeypatch, fake_run):
+    provider = _cli_provider(monkeypatch, fake_run)
+    with pytest.raises(ClaudeCliError):
+        provider.generate_text("p")
+
+
+def test_claude_cli_generate_with_tools_wires_bot_tools_through_mcp(monkeypatch):
+    fake_run = _FakeRun(stdout=_cli_output('{"response_text": "ok"}'))
+    provider = _cli_provider(monkeypatch, fake_run)
+
+    def executor(name, args):  # MCP 서버 프로세스가 실행하므로 여기선 불리면 안 된다
+        raise AssertionError("tool_executor는 부모 프로세스에서 호출되지 않는다")
+
+    tools = [{"name": "read_daily_note", "description": "d", "parameters": {}},
+             {"name": "search_memory", "description": "d", "parameters": {}}]
+    assert provider.generate_with_tools("p", tools, executor, max_rounds=3) == '{"response_text": "ok"}'
+
+    assert fake_run.arg_after("--tools") == ""  # 내장 도구(Bash/Read/...)는 하나도 안 준다
+    assert fake_run.arg_after("--max-turns") == "3"
+    assert fake_run.arg_after("--allowedTools") == "mcp__bot__read_daily_note,mcp__bot__search_memory"
+    server = json.loads(fake_run.arg_after("--mcp-config"))["mcpServers"]["bot"]
+    assert server["args"] == ["-m", "app.mcp_tool_server"]
+    assert server["env"]["PYTHONPATH"] == str(llm_providers.PROJECT_ROOT)
+    assert server["env"]["LOG_DIR"] == llm_providers.os.path.abspath(llm_providers.LOG_DIR)

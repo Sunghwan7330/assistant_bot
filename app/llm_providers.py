@@ -3,13 +3,23 @@ LLM 프로바이더 추상화. llm_engine.py는 이 모듈이 골라주는 provi
 generate_text()/generate_with_tools()만 호출하고, Gemini/Claude 각각의 SDK
 세부사항은 몰라도 된다.
 
+ClaudeCliProvider는 SDK가 아니라 로컬 `claude -p` 프로세스를 부른다 (구독
+인증, 도구는 app.mcp_tool_server를 통해 MCP로 전달).
+
 새 프로바이더를 추가하려면: .available, .generate_text(prompt, json_mode),
 .generate_with_tools(prompt, tools, tool_executor, max_rounds)를 구현하는
 클래스를 추가하고 get_provider()의 분기에 등록하면 된다. tools는
 bot_tools.TOOL_SPECS 형식(JSON Schema 기반 dict 리스트) — 각 provider가
 자기 SDK 형식으로 알아서 변환한다.
 """
-from typing import Any, Callable, Dict, List
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional
 
 from google import genai
 from google.genai import types as genai_types
@@ -20,7 +30,14 @@ from app.config import (
     GEMINI_MODEL,
     ANTHROPIC_API_KEY,
     CLAUDE_MODEL,
+    CLAUDE_CLI_PATH,
+    CLAUDE_CLI_MODEL,
+    CLAUDE_CLI_TIMEOUT,
     LLM_PROVIDER,
+    LOG_DIR,
+    OBSIDIAN_VAULT_PATH,
+    PROJECT_ROOT,
+    WIKI_DIR,
 )
 from app.logger import logger
 
@@ -158,8 +175,164 @@ class ClaudeProvider:
         return _claude_text(response) if response is not None else ""
 
 
+
+class ClaudeCliError(RuntimeError):
+    """claude -p 호출이 실패했다. 종료 코드가 0이어도 이걸 던질 수 있다."""
+
+
+# MCP 서버 이름. CLI 안에서 도구 이름은 mcp__<서버>__<도구>가 된다.
+_CLI_MCP_SERVER = "bot"
+# CLI 작업 디렉토리. 레포 안에서 돌리면 AGENTS.md(개발 문서)가 봇의 컨텍스트에
+# 섞여 들어가므로 비어 있는 별도 디렉토리를 쓴다. 고정 경로인 이유: CLI가 cwd별로
+# ~/.claude.json에 프로젝트 항목을 남겨서, 매번 새 임시 디렉토리면 그게 쌓인다.
+_CLI_WORKDIR = os.path.join(tempfile.gettempdir(), "telegram_assistant_bot_claude_cli")
+# Claude Code 기본 시스템 프롬프트(코딩 에이전트용)를 대체한다. 봇의 실제 지침은
+# 지금까지처럼 전부 user 턴의 프롬프트(app/prompts/*.md)에 있다.
+_CLI_SYSTEM_PROMPT = (
+    "너는 개인 비서 텔레그램 봇의 언어 모델 백엔드다. 사용자 턴의 지시를 그대로 따르고, "
+    "지시된 형식의 결과물만 출력한다. 도구가 주어지면 지시에 필요할 때만 쓴다."
+)
+# 자식 프로세스에서 지우는 환경변수. .env를 읽은 봇 프로세스엔 ANTHROPIC_API_KEY가
+# 들어 있고, CLI는 이 값이 있으면 구독(OAuth) 대신 API 키로 인증한다 — 이 provider를
+# 쓰는 이유 자체가 사라진다(실제로 이 키는 크레딧 0이라 전부 400이 난다).
+_CLI_STRIPPED_ENV = ("ANTHROPIC_API_KEY",)
+
+
+def _resolve_cli_path(configured: str) -> Optional[str]:
+    found = shutil.which(configured)
+    if found:
+        return found
+    if configured == "claude":
+        fallback = Path.home() / ".local" / "bin" / "claude"
+        if fallback.is_file() and os.access(fallback, os.X_OK):
+            return str(fallback)
+    return None
+
+
+def _parse_cli_result(proc: subprocess.CompletedProcess) -> Dict[str, Any]:
+    """
+    `claude -p --output-format json`의 결과를 검사해서, 성공일 때만 그 dict를 돌려준다.
+
+    종료 코드만 보면 안 된다: claude -p는 API 오류(429 "You've hit your session
+    limit" 등)에도 0으로 끝나고 오류 문장을 result에 담는다(2026-09-12 위키 compile이
+    이걸로 조용히 죽었다). 텍스트를 그대로 받았다면 그 문장이 is_fallback=False인
+    정상 일기로 반환돼 기존 일기를 덮어썼을 것이다. 그래서 is_error/subtype을 보고
+    예외를 던진다 — 그래야 _with_retries와 각 호출부의 폴백이 평소처럼 작동한다.
+    """
+    stdout = (proc.stdout or "").strip()
+    data = None
+    for candidate in (stdout, stdout.splitlines()[-1] if stdout else ""):
+        try:
+            data = json.loads(candidate)
+            break
+        except ValueError:
+            continue
+    if not isinstance(data, dict):
+        stderr_tail = (proc.stderr or "").strip()[-300:]
+        raise ClaudeCliError(f"CLI 출력을 읽을 수 없음 (exit {proc.returncode}): {stderr_tail or stdout[:300]}")
+
+    if data.get("is_error") or data.get("subtype") != "success" or proc.returncode != 0:
+        raise ClaudeCliError(
+            f"CLI 오류 (exit {proc.returncode}, subtype={data.get('subtype')}, "
+            f"api_error_status={data.get('api_error_status')}): {str(data.get('result', ''))[:300]}"
+        )
+    if not isinstance(data.get("result"), str):
+        raise ClaudeCliError("CLI 결과에 result 텍스트가 없음")
+    return data
+
+
+class ClaudeCliProvider:
+    """
+    API 대신 로컬 Claude Code CLI(`claude -p`)를 구독 인증으로 호출한다.
+
+    프롬프트는 다른 provider와 똑같이 llm_engine이 만든 것을 stdin으로 넘긴다 —
+    CLI 쪽 스킬/CLAUDE.md/설정에 지침을 두지 않는다(지침이 app/prompts와 두 곳으로
+    갈라지고, 그걸 쓸지 말지를 모델이 정하게 된다). 그래서 사용자/프로젝트 설정,
+    MCP, 세션 저장을 전부 끄고 빈 작업 디렉토리에서 돌린다. 2026-12-01 실측: 기동
+    오버헤드 약 1.3초, 운영 프롬프트(14k 토큰) + Sonnet 응답까지 약 4.3초.
+
+    --bare는 못 쓴다: OAuth를 읽지 않고 ANTHROPIC_API_KEY만 받는다.
+    """
+    def __init__(self):
+        self._cli_path = _resolve_cli_path(CLAUDE_CLI_PATH)
+
+    @property
+    def available(self) -> bool:
+        return self._cli_path is not None
+
+    def _run(self, prompt: str, extra_args: List[str]) -> Dict[str, Any]:
+        cmd = [
+            self._cli_path, "-p",
+            "--output-format", "json",
+            "--no-session-persistence",
+            "--setting-sources", "",
+            "--strict-mcp-config",
+            "--system-prompt", _CLI_SYSTEM_PROMPT,
+            "--model", CLAUDE_CLI_MODEL,
+            *extra_args,
+        ]
+        env = {k: v for k, v in os.environ.items() if k not in _CLI_STRIPPED_ENV}
+        os.makedirs(_CLI_WORKDIR, exist_ok=True)
+        try:
+            # 프롬프트는 반드시 stdin으로 — stdin을 열어둔 채 인자로 넘기면 CLI가
+            # 입력을 3초 기다린다(실측). timeout이 지나면 subprocess.run이 죽여준다.
+            proc = subprocess.run(
+                cmd, input=prompt, capture_output=True, text=True, encoding="utf-8",
+                timeout=CLAUDE_CLI_TIMEOUT, cwd=_CLI_WORKDIR, env=env,
+            )
+        except subprocess.TimeoutExpired:
+            raise ClaudeCliError(f"CLI가 {CLAUDE_CLI_TIMEOUT:.0f}초 안에 끝나지 않아 중단함")
+        return _parse_cli_result(proc)
+
+    def generate_text(self, prompt: str, json_mode: bool = False) -> str:
+        data = self._run(prompt, ["--tools", "", "--effort", "low" if json_mode else "medium"])
+        return data["result"]
+
+    def generate_with_tools(
+        self,
+        prompt: str,
+        tools: List[Dict[str, Any]],
+        tool_executor: ToolExecutor,
+        max_rounds: int = 3
+    ) -> str:
+        """
+        도구 실행은 이 프로세스가 아니라 CLI가 띄운 app.mcp_tool_server가 한다 — 그
+        서버는 bot_tools.execute_tool을 그대로 쓰므로 tool_executor는 받기만 하고
+        부르지 않는다. 대신 허용 목록은 넘겨받은 tools 이름으로만 만든다.
+
+        API provider들은 max_rounds를 다 쓰면 마지막 텍스트를 돌려주지만, CLI는
+        --max-turns 초과를 오류(subtype=error_max_turns)로 끝내므로 여기선 예외가 된다.
+        """
+        server_env = {
+            "PYTHONPATH": str(PROJECT_ROOT),
+            # 봇과 정확히 같은 볼트/로그 위치를 보게 한다 (.env보다 우선).
+            "OBSIDIAN_VAULT_PATH": os.path.abspath(OBSIDIAN_VAULT_PATH),
+            "WIKI_DIR": os.path.abspath(WIKI_DIR),
+            "LOG_DIR": os.path.abspath(LOG_DIR),
+        }
+        mcp_config = {"mcpServers": {_CLI_MCP_SERVER: {
+            "type": "stdio",
+            "command": sys.executable,
+            "args": ["-m", "app.mcp_tool_server"],
+            "env": server_env,
+        }}}
+        allowed = ",".join(f"mcp__{_CLI_MCP_SERVER}__{t['name']}" for t in tools)
+        data = self._run(prompt, [
+            "--tools", "",
+            "--effort", "low",
+            "--max-turns", str(max_rounds),
+            "--mcp-config", json.dumps(mcp_config, ensure_ascii=False),
+            "--allowedTools", allowed,
+        ])
+        if data.get("num_turns", 1) > 1:
+            logger.info(f"[ClaudeCliProvider] 도구 사용 포함 {data.get('num_turns')}턴, {data.get('duration_ms')}ms")
+        return data["result"]
+
+
 def get_provider():
     """LLM_PROVIDER 설정값으로 프로바이더를 고른다. 아는 값이 아니면 기본값(Gemini)."""
     if LLM_PROVIDER == "claude":
         return ClaudeProvider()
+    if LLM_PROVIDER == "claude_cli":
+        return ClaudeCliProvider()
     return GeminiProvider()
