@@ -61,3 +61,54 @@ def test_warns_when_claude_provider_missing_key(monkeypatch):
 
     assert len(fake_logger.warnings) == 1
     assert "ANTHROPIC_API_KEY" in fake_logger.warnings[0]
+
+
+class _FakeProvider:
+    def __init__(self, available):
+        self.available = available
+
+
+class _InfoLogger(_FakeLogger):
+    def __init__(self):
+        super().__init__()
+        self.infos = []
+
+    def info(self, msg):
+        self.infos.append(msg)
+
+
+def test_warns_when_claude_cli_binary_missing(monkeypatch):
+    monkeypatch.setattr(main, "LLM_PROVIDER", "claude_cli")
+    monkeypatch.setattr(main.llm_engine, "provider", _FakeProvider(available=False))
+    fake_logger = _FakeLogger()
+    monkeypatch.setattr(main, "logger", fake_logger)
+
+    main.warn_if_llm_api_key_missing()
+
+    assert len(fake_logger.warnings) == 1
+    assert "claude_cli" in fake_logger.warnings[0]
+
+
+def test_no_gemini_key_warning_for_claude_cli(monkeypatch):
+    # claude_cli는 키가 필요 없다 — Gemini 키가 비어 있어도 경고하면 오탐이다.
+    monkeypatch.setattr(main, "LLM_PROVIDER", "claude_cli")
+    monkeypatch.setattr(main, "GEMINI_API_KEY", "")
+    monkeypatch.setattr(main.llm_engine, "provider", _FakeProvider(available=True))
+    fake_logger = _FakeLogger()
+    monkeypatch.setattr(main, "logger", fake_logger)
+
+    main.warn_if_llm_api_key_missing()
+
+    assert fake_logger.warnings == []
+
+
+def test_log_llm_provider_names_the_actual_provider_class(monkeypatch):
+    # 모르는 값은 조용히 Gemini로 떨어지므로 설정값이 아니라 실제 객체를 찍어야 한다.
+    monkeypatch.setattr(main, "LLM_PROVIDER", "claude-cli-typo")
+    monkeypatch.setattr(main.llm_engine, "provider", _FakeProvider(available=True))
+    fake_logger = _InfoLogger()
+    monkeypatch.setattr(main, "logger", fake_logger)
+
+    main.log_llm_provider()
+
+    assert fake_logger.infos == ["🧠 LLM provider: _FakeProvider (LLM_PROVIDER=claude-cli-typo)"]
