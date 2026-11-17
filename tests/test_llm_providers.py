@@ -309,3 +309,28 @@ def test_claude_cli_generate_with_tools_wires_bot_tools_through_mcp(monkeypatch)
     assert server["args"] == ["-m", "app.mcp_tool_server"]
     assert server["env"]["PYTHONPATH"] == str(llm_providers.PROJECT_ROOT)
     assert server["env"]["LOG_DIR"] == llm_providers.os.path.abspath(llm_providers.LOG_DIR)
+
+
+def test_claude_cli_logs_every_call_with_turns_and_timing(monkeypatch):
+    # 한 턴짜리 호출도 남아야 어느 provider가 처리했는지 로그로 확인할 수 있다.
+    fake_run = _FakeRun(stdout=_cli_output("ok", duration_api_ms=2500))
+    provider = _cli_provider(monkeypatch, fake_run)
+    infos = []
+    monkeypatch.setattr(llm_providers.logger, "info", infos.append)
+
+    provider.generate_text("p")
+
+    assert len(infos) == 1
+    assert infos[0].startswith("[ClaudeCliProvider]")
+    assert "1턴" in infos[0] and "api 2.5s" in infos[0]
+
+
+def test_claude_cli_failure_does_not_log_success_line(monkeypatch):
+    fake_run = _FakeRun(stdout=_cli_output("limit", is_error=True))
+    provider = _cli_provider(monkeypatch, fake_run)
+    infos = []
+    monkeypatch.setattr(llm_providers.logger, "info", infos.append)
+
+    with pytest.raises(ClaudeCliError):
+        provider.generate_text("p")
+    assert infos == []

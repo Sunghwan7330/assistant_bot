@@ -18,6 +18,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
@@ -273,6 +274,7 @@ class ClaudeCliProvider:
         ]
         env = {k: v for k, v in os.environ.items() if k not in _CLI_STRIPPED_ENV}
         os.makedirs(_CLI_WORKDIR, exist_ok=True)
+        started = time.monotonic()
         try:
             # 프롬프트는 반드시 stdin으로 — stdin을 열어둔 채 인자로 넘기면 CLI가
             # 입력을 3초 기다린다(실측). timeout이 지나면 subprocess.run이 죽여준다.
@@ -282,7 +284,15 @@ class ClaudeCliProvider:
             )
         except subprocess.TimeoutExpired:
             raise ClaudeCliError(f"CLI가 {CLAUDE_CLI_TIMEOUT:.0f}초 안에 끝나지 않아 중단함")
-        return _parse_cli_result(proc)
+        data = _parse_cli_result(proc)
+        # 호출마다 한 줄. 한 턴에 끝난 호출은 이게 없으면 어느 provider가 처리했는지조차
+        # 로그로 알 수 없다. wall은 CLI 기동 포함, api는 CLI가 보고한 모델 응답 시간 —
+        # 둘의 차이가 CLI 오버헤드다(2026-12-01 실측 약 1.3초).
+        logger.info(
+            f"[ClaudeCliProvider] {CLAUDE_CLI_MODEL} {data.get('num_turns')}턴, "
+            f"wall {time.monotonic() - started:.1f}s / api {(data.get('duration_api_ms') or 0) / 1000:.1f}s"
+        )
+        return data
 
     def generate_text(self, prompt: str, json_mode: bool = False) -> str:
         data = self._run(prompt, ["--tools", "", "--effort", "low" if json_mode else "medium"])
@@ -324,8 +334,6 @@ class ClaudeCliProvider:
             "--mcp-config", json.dumps(mcp_config, ensure_ascii=False),
             "--allowedTools", allowed,
         ])
-        if data.get("num_turns", 1) > 1:
-            logger.info(f"[ClaudeCliProvider] 도구 사용 포함 {data.get('num_turns')}턴, {data.get('duration_ms')}ms")
         return data["result"]
 
 
