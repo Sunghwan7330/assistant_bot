@@ -23,7 +23,13 @@ LLM_PROVIDER = os.getenv("LLM_PROVIDER", "gemini").strip().lower()
 CLAUDE_CLI_PATH = os.getenv("CLAUDE_CLI_PATH", "claude")
 CLAUDE_CLI_MODEL = os.getenv("CLAUDE_CLI_MODEL", "") or CLAUDE_MODEL
 # 한 번의 CLI 호출(도구 왕복 포함)이 이 시간(초)을 넘기면 프로세스를 죽이고 실패로 친다.
-CLAUDE_CLI_TIMEOUT = float(os.getenv("CLAUDE_CLI_TIMEOUT", "90"))
+# builtin 모드 대화 응답은 보통 15~30초(2026-12-02 실측)라 여유를 둔다.
+CLAUDE_CLI_TIMEOUT = float(os.getenv("CLAUDE_CLI_TIMEOUT", "180"))
+# 대화 응답(generate_with_tools)에서 CLI에 줄 도구.
+# "mcp": app.mcp_tool_server로 bot_tools의 3개 도구만 준다.
+# "builtin": CLI 내장 Read/Grep/Glob으로 볼트(wiki, Daily Notes, raw)를 직접 읽게 한다.
+#            읽는 횟수가 늘어 느리지만(약 10초 → 15~30초) 더 많은 기록을 참고한다.
+CLAUDE_CLI_TOOLS = os.getenv("CLAUDE_CLI_TOOLS", "builtin").strip().lower()
 OBSIDIAN_VAULT_PATH = os.getenv("OBSIDIAN_VAULT_PATH", "/home/chak1212/obsidian_vault")
 # 별도의 LLM Wiki 프로젝트가 관리하는 지식베이스. 이 봇은 읽기만 하고 절대 쓰지
 # 않는다 (ensure_directories()에 WIKI_DIR을 넣지 않는 것도 그래서 의도적임).

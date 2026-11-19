@@ -247,6 +247,32 @@ Things a fresh read of the individual files won't make obvious:
   cron, `claude` is not on `PATH`; `_resolve_cli_path` falls back to `~/.local/bin/claude`. Measured 2026-12-01: ~1.3s CLI startup overhead, ~4.3s for
   a real 14k-token `process_message` prompt on Sonnet, ~6–7s with one tool round-trip. All usage
   counts against the same subscription limit as the 02:00 wiki compile and interactive Claude Code.
+- **By default (`CLAUDE_CLI_TOOLS=builtin`) the CLI's conversation replies don't use the MCP
+  server at all — the CLI reads the vault itself with built-in `Read`/`Grep`/`Glob`.** Points (3)
+  and (4) above apply only to `CLAUDE_CLI_TOOLS=mcp`, which is kept as the fast mode and the way
+  back. Why the switch: replaying real messages against a vault snapshot taken at each message's
+  arrival time (2026-12-02), the three narrow tools answered "요즘 운동 얼마나 했더라?" with
+  "last workout early September", while builtin read `wiki/health/운동.md` and got the real
+  11/26 squat session. It costs ~15–30s per reply instead of ~10s, which the user accepted
+  explicitly in exchange for quality. What keeps this safe and provider-neutral:
+  - **The prompt is unchanged.** `process_message.md` still names `read_daily_note` and the other
+    two tools; `app/prompts/cli_vault_guide.md`, appended to the system prompt, maps each of them to
+    a `Read`/`Grep` on a concrete path and describes the vault layout. That's why `llm_engine` still
+    doesn't know which provider or mode is active. The facts-only-from-the-user-message rule holds
+    for anything read this way too.
+  - **Read-only, and confined to `wiki/`, `Daily Notes/`, `raw/`.** The tools are only
+    `Read,Grep,Glob`; saving still happens in the bot from the returned JSON, so every overwrite
+    guard and validation above still applies. `--restricted` confines file tools to the working
+    dir plus `--add-dir`, and `--permission-prompts none` denies anything that would ask. Measured:
+    the repo's `.env`, the vault's own `AGENTS.md`, and `imports/` (KakaoTalk originals) were all
+    refused. The vault root is deliberately **not** an `--add-dir`, for exactly those last two.
+    Never put `Read` in `--allowedTools`, because that allows it on any path.
+  - **`--output-format stream-json`** so `_log_cli_tool_uses` can write a `[CLI Tool]` line per
+    call (and a warning per refused one) — the replacement for the `[Tool]` log, and the only way
+    to see what the model looked at. The final stream line is the same result object, so
+    `_parse_cli_result` is shared. `--max-turns` is `_CLI_BUILTIN_MAX_TURNS` (15), not the
+    `max_rounds=3` sized for the MCP tools; effort is `medium`.
+  - The model occasionally probes `Read /dev/null` and gets refused; it's harmless noise.
 - **`process_user_message` uses real multi-turn tool use, not just injected context.** `app/bot_tools.py`
   declares three tools (`read_daily_note(date)`, `read_wiki_page(path)`, `search_memory(keyword)`) in
   one provider-neutral JSON Schema-ish spec (`TOOL_SPECS`) that both providers translate to their own
