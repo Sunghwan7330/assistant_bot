@@ -4,7 +4,8 @@ generate_text()/generate_with_tools()만 호출하고, Gemini/Claude 각각의 S
 세부사항은 몰라도 된다.
 
 ClaudeCliProvider는 SDK가 아니라 로컬 `claude -p` 프로세스를 부른다 (구독
-인증, 도구는 app.mcp_tool_server를 통해 MCP로 전달).
+인증, 도구는 CLAUDE_CLI_TOOLS에 따라 app.mcp_tool_server를 통한 MCP 또는 CLI
+내장 Read/Grep/Glob).
 
 새 프로바이더를 추가하려면: .available, .generate_text(prompt, json_mode),
 .generate_with_tools(prompt, tools, tool_executor, max_rounds)를 구현하는
@@ -34,11 +35,13 @@ from app.config import (
     CLAUDE_CLI_PATH,
     CLAUDE_CLI_MODEL,
     CLAUDE_CLI_TIMEOUT,
+    CLAUDE_CLI_TOOLS,
     LLM_PROVIDER,
     LOG_DIR,
     OBSIDIAN_VAULT_PATH,
     PROJECT_ROOT,
     WIKI_DIR,
+    get_prompt,
 )
 from app.logger import logger
 
@@ -193,6 +196,12 @@ _CLI_SYSTEM_PROMPT = (
     "너는 개인 비서 텔레그램 봇의 언어 모델 백엔드다. 사용자 턴의 지시를 그대로 따르고, "
     "지시된 형식의 결과물만 출력한다. 도구가 주어지면 지시에 필요할 때만 쓴다."
 )
+# CLAUDE_CLI_TOOLS=builtin일 때 CLI에 주는 내장 도구. 전부 읽기 전용이다 — 저장은
+# 지금처럼 봇이 JSON을 받아서 한다(검증·덮어쓰기 방지가 코드에 있으므로).
+_CLI_BUILTIN_TOOLS = "Read,Grep,Glob"
+# builtin 모드는 맥락을 직접 찾아 읽으므로 턴이 많다. llm_engine이 넘기는
+# max_rounds(3)는 MCP 도구 기준이라 여기선 쓰지 않는다.
+_CLI_BUILTIN_MAX_TURNS = 15
 # 자식 프로세스에서 지우는 환경변수. .env를 읽은 봇 프로세스엔 ANTHROPIC_API_KEY가
 # 들어 있고, CLI는 이 값이 있으면 구독(OAuth) 대신 API 키로 인증한다 — 이 provider를
 # 쓰는 이유 자체가 사라진다(실제로 이 키는 크레딧 0이라 전부 400이 난다).
@@ -208,6 +217,51 @@ def _resolve_cli_path(configured: str) -> Optional[str]:
         if fallback.is_file() and os.access(fallback, os.X_OK):
             return str(fallback)
     return None
+
+
+def _vault_read_dirs() -> List[str]:
+    """
+    builtin 모드에서 CLI가 읽을 수 있는 디렉토리. 볼트 루트가 아니라 이 셋만 연다 —
+    루트엔 볼트 자체의 AGENTS.md(위키 운영 지침)와 카톡 원본(imports/)이 있다.
+    없는 디렉토리는 뺀다.
+    """
+    vault = os.path.abspath(OBSIDIAN_VAULT_PATH)
+    dirs = [os.path.abspath(WIKI_DIR), os.path.join(vault, "Daily Notes"), os.path.join(vault, "raw")]
+    return [d for d in dirs if os.path.isdir(d)]
+
+
+def _builtin_system_prompt() -> str:
+    guide = get_prompt("cli_vault_guide")
+    guide = guide.replace("{vault_dir}", os.path.abspath(OBSIDIAN_VAULT_PATH).rstrip("/"))
+    guide = guide.replace("{wiki_dir}", os.path.abspath(WIKI_DIR).rstrip("/"))
+    return f"{_CLI_SYSTEM_PROMPT}\n\n{guide}"
+
+
+def _log_cli_tool_uses(stdout: str) -> None:
+    """
+    stream-json 출력에서 도구 호출과 실패한 결과를 한 줄씩 로그로 남긴다. builtin
+    모드에선 bot_tools.execute_tool의 [Tool] 로그가 없으므로, 모델이 무엇을 읽었는지
+    볼 수 있는 곳은 여기뿐이다.
+    """
+    vault_prefix = os.path.abspath(OBSIDIAN_VAULT_PATH).rstrip("/") + "/"
+    for line in stdout.splitlines():
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(event, dict) or event.get("type") not in ("assistant", "user"):
+            continue
+        content = (event.get("message") or {}).get("content")
+        if not isinstance(content, list):
+            continue
+        for block in content:
+            if not isinstance(block, dict):
+                continue
+            if block.get("type") == "tool_use":
+                args = json.dumps(block.get("input"), ensure_ascii=False).replace(vault_prefix, "")
+                logger.info(f"[CLI Tool] {block.get('name')} {args[:200]}")
+            elif block.get("type") == "tool_result" and block.get("is_error"):
+                logger.warning(f"[CLI Tool] 실패: {str(block.get('content'))[:200]}")
 
 
 def _parse_cli_result(proc: subprocess.CompletedProcess) -> Dict[str, Any]:
@@ -261,14 +315,22 @@ class ClaudeCliProvider:
     def available(self) -> bool:
         return self._cli_path is not None
 
-    def _run(self, prompt: str, extra_args: List[str]) -> Dict[str, Any]:
+    def _run(
+        self, prompt: str, extra_args: List[str],
+        system_prompt: str = _CLI_SYSTEM_PROMPT, stream: bool = False,
+    ) -> Dict[str, Any]:
+        """
+        stream=True면 stream-json으로 받아 도구 호출을 로그로 남긴다. 마지막 줄이
+        json 모드와 같은 result 객체라 _parse_cli_result는 그대로 쓴다.
+        """
+        output_args = ["--output-format", "stream-json", "--verbose"] if stream else ["--output-format", "json"]
         cmd = [
             self._cli_path, "-p",
-            "--output-format", "json",
+            *output_args,
             "--no-session-persistence",
             "--setting-sources", "",
             "--strict-mcp-config",
-            "--system-prompt", _CLI_SYSTEM_PROMPT,
+            "--system-prompt", system_prompt,
             "--model", CLAUDE_CLI_MODEL,
             *extra_args,
         ]
@@ -284,6 +346,8 @@ class ClaudeCliProvider:
             )
         except subprocess.TimeoutExpired:
             raise ClaudeCliError(f"CLI가 {CLAUDE_CLI_TIMEOUT:.0f}초 안에 끝나지 않아 중단함")
+        if stream:
+            _log_cli_tool_uses(proc.stdout or "")
         data = _parse_cli_result(proc)
         # 호출마다 한 줄. 한 턴에 끝난 호출은 이게 없으면 어느 provider가 처리했는지조차
         # 로그로 알 수 없다. wall은 CLI 기동 포함, api는 CLI가 보고한 모델 응답 시간 —
@@ -312,7 +376,12 @@ class ClaudeCliProvider:
 
         API provider들은 max_rounds를 다 쓰면 마지막 텍스트를 돌려주지만, CLI는
         --max-turns 초과를 오류(subtype=error_max_turns)로 끝내므로 여기선 예외가 된다.
+
+        CLAUDE_CLI_TOOLS=builtin이면 MCP 대신 내장 Read/Grep/Glob으로 볼트를 직접
+        읽게 한다 (_generate_with_builtin_tools).
         """
+        if CLAUDE_CLI_TOOLS == "builtin":
+            return self._generate_with_builtin_tools(prompt)
         server_env = {
             "PYTHONPATH": str(PROJECT_ROOT),
             # 봇과 정확히 같은 볼트/로그 위치를 보게 한다 (.env보다 우선).
@@ -334,6 +403,29 @@ class ClaudeCliProvider:
             "--mcp-config", json.dumps(mcp_config, ensure_ascii=False),
             "--allowedTools", allowed,
         ])
+        return data["result"]
+
+    def _generate_with_builtin_tools(self, prompt: str) -> str:
+        """
+        프롬프트는 MCP 모드와 같다. 거기 나오는 MCP 도구 이름을 내장 도구로 바꿔 쓰는
+        방법은 시스템 프롬프트(app/prompts/cli_vault_guide.md)가 알려준다. 그래서
+        llm_engine은 어느 모드인지 몰라도 된다.
+
+        --restricted가 읽기 범위를 작업 디렉토리와 --add-dir로 가둔다(2026-12-02 실측:
+        레포 .env, 볼트 AGENTS.md, imports/ 모두 거부됨). --permission-prompts none은
+        권한을 물어야 하는 호출을 묻지 않고 거부한다. 이 둘이 없으면 볼트 밖 파일을
+        읽을 수 있다. --allowedTools에 Read를 넣지 않는 것도 같은 이유다 — 넣으면
+        경로와 무관하게 허용된다.
+        """
+        read_dirs = _vault_read_dirs()
+        data = self._run(prompt, [
+            "--restricted",
+            "--permission-prompts", "none",
+            "--tools", _CLI_BUILTIN_TOOLS,
+            *(["--add-dir", *read_dirs] if read_dirs else []),
+            "--effort", "medium",
+            "--max-turns", str(_CLI_BUILTIN_MAX_TURNS),
+        ], system_prompt=_builtin_system_prompt(), stream=True)
         return data["result"]
 
 

@@ -292,6 +292,7 @@ def test_claude_cli_failures_raise(monkeypatch, fake_run):
 
 
 def test_claude_cli_generate_with_tools_wires_bot_tools_through_mcp(monkeypatch):
+    monkeypatch.setattr(llm_providers, "CLAUDE_CLI_TOOLS", "mcp")
     fake_run = _FakeRun(stdout=_cli_output('{"response_text": "ok"}'))
     provider = _cli_provider(monkeypatch, fake_run)
 
@@ -334,3 +335,67 @@ def test_claude_cli_failure_does_not_log_success_line(monkeypatch):
     with pytest.raises(ClaudeCliError):
         provider.generate_text("p")
     assert infos == []
+
+
+def _stream_output(*events, result='{"response_text": "ok"}'):
+    lines = [json.dumps(e, ensure_ascii=False) for e in events]
+    return "\n".join([*lines, _cli_output(result)])
+
+
+def test_claude_cli_builtin_mode_reads_vault_directly(monkeypatch, tmp_path):
+    vault = tmp_path / "vault"
+    for d in ("wiki", "Daily Notes", "raw", "imports"):
+        (vault / d).mkdir(parents=True)
+    monkeypatch.setattr(llm_providers, "CLAUDE_CLI_TOOLS", "builtin")
+    monkeypatch.setattr(llm_providers, "OBSIDIAN_VAULT_PATH", str(vault))
+    monkeypatch.setattr(llm_providers, "WIKI_DIR", str(vault / "wiki"))
+    fake_run = _FakeRun(stdout=_stream_output())
+    provider = _cli_provider(monkeypatch, fake_run)
+
+    def executor(name, args):
+        raise AssertionError("builtin 모드에선 bot_tools를 쓰지 않는다")
+
+    assert provider.generate_with_tools("p", [{"name": "search_memory"}], executor) == '{"response_text": "ok"}'
+
+    cmd = fake_run.cmd
+    assert fake_run.arg_after("--tools") == "Read,Grep,Glob"  # 쓰기·실행 도구 없음
+    # 볼트 밖 읽기를 막는 두 플래그. 빠지면 레포 .env 같은 파일까지 읽힌다.
+    assert "--restricted" in cmd
+    assert fake_run.arg_after("--permission-prompts") == "none"
+    assert "--allowedTools" not in cmd and "--mcp-config" not in cmd
+    start = cmd.index("--add-dir") + 1
+    read_dirs = cmd[start:start + 3]
+    assert read_dirs == [str(vault / "wiki"), str(vault / "Daily Notes"), str(vault / "raw")]
+    assert str(vault) not in read_dirs and str(vault / "imports") not in cmd  # 루트·카톡 원본은 안 연다
+    assert fake_run.arg_after("--output-format") == "stream-json"
+    system_prompt = fake_run.arg_after("--system-prompt")
+    assert f"{vault}/Daily Notes/YYYY-MM-DD.md" in system_prompt
+    assert "{vault_dir}" not in system_prompt and "{wiki_dir}" not in system_prompt
+
+
+def test_claude_cli_builtin_mode_logs_tool_calls_and_failures(monkeypatch, tmp_path):
+    (tmp_path / "wiki").mkdir()
+    monkeypatch.setattr(llm_providers, "CLAUDE_CLI_TOOLS", "builtin")
+    monkeypatch.setattr(llm_providers, "OBSIDIAN_VAULT_PATH", str(tmp_path))
+    monkeypatch.setattr(llm_providers, "WIKI_DIR", str(tmp_path / "wiki"))
+    fake_run = _FakeRun(stdout=_stream_output(
+        {"type": "system", "subtype": "init"},
+        {"type": "assistant", "message": {"content": [
+            {"type": "text", "text": "찾아볼게"},
+            {"type": "tool_use", "name": "Read", "input": {"file_path": f"{tmp_path}/wiki/people/홍길동.md"}},
+        ]}},
+        {"type": "user", "message": {"content": [
+            {"type": "tool_result", "content": "/etc/passwd is outside ...", "is_error": True},
+        ]}},
+    ))
+    provider = _cli_provider(monkeypatch, fake_run)
+    infos, warnings = [], []
+    monkeypatch.setattr(llm_providers.logger, "info", infos.append)
+    monkeypatch.setattr(llm_providers.logger, "warning", warnings.append)
+
+    provider.generate_with_tools("p", [], lambda n, a: "")
+
+    tool_lines = [l for l in infos if l.startswith("[CLI Tool]")]
+    assert tool_lines == ['[CLI Tool] Read {"file_path": "wiki/people/홍길동.md"}']  # 볼트 경로는 줄여서
+    assert warnings and "outside" in warnings[0]
+    assert infos[-1].startswith("[ClaudeCliProvider]")
