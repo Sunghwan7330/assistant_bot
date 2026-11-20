@@ -180,6 +180,52 @@ def test_gemini_generate_with_tools_executes_tool_then_returns_final_text():
     assert len(fake_client.models.calls) == 2
 
 
+def _function_calling_mode(call):
+    tool_config = call["config"].tool_config
+    return tool_config.function_calling_config.mode if tool_config else None
+
+
+def test_gemini_require_tool_forces_only_the_first_round():
+    # 약한 모델이 "먼저 기록을 확인하라"는 지시를 건너뛰지 못하게 첫 턴만 강제한다.
+    provider = GeminiProvider.__new__(GeminiProvider)
+    fc = _FakeGeminiFunctionCallPart("read_daily_note", {"date": "2026-08-15"})
+    provider._client = _FakeGeminiClient([
+        _FakeGeminiResponse(function_calls=[fc], text=None),
+        _FakeGeminiResponse(function_calls=[], text="최종"),
+    ])
+
+    assert provider.generate_with_tools("p", _SAMPLE_TOOLS, lambda n, a: "결과", require_tool=True) == "최종"
+
+    first, second = provider._client.models.calls
+    assert str(_function_calling_mode(first)).endswith("ANY")
+    assert _function_calling_mode(second) is None
+
+
+def test_gemini_without_require_tool_leaves_the_choice_to_the_model():
+    provider = GeminiProvider.__new__(GeminiProvider)
+    provider._client = _FakeGeminiClient([_FakeGeminiResponse(function_calls=[], text="바로 답")])
+    provider.generate_with_tools("p", _SAMPLE_TOOLS, lambda n, a: "")
+    assert _function_calling_mode(provider._client.models.calls[0]) is None
+
+
+def test_gemini_exhausted_rounds_asks_for_a_final_answer_without_tools():
+    # 도구만 끄고 다시 부르면 빈 답이 왔다 — 마지막 도구 결과 턴에 "지금 답하라"를 붙인다.
+    provider = GeminiProvider.__new__(GeminiProvider)
+    fc = _FakeGeminiFunctionCallPart("read_daily_note", {"date": "2026-08-15"})
+    provider._client = _FakeGeminiClient([
+        _FakeGeminiResponse(function_calls=[fc], text=None),
+        _FakeGeminiResponse(function_calls=[fc], text=None),
+        _FakeGeminiResponse(function_calls=[], text='{"response_text": "마무리"}'),
+    ])
+
+    result = provider.generate_with_tools("p", _SAMPLE_TOOLS, lambda n, a: "결과", max_rounds=2)
+
+    assert result == '{"response_text": "마무리"}'
+    final = provider._client.models.calls[-1]
+    assert str(_function_calling_mode(final)).endswith("NONE")
+    assert "도구는 더 쓸 수 없습니다" in final["contents"][-1].parts[-1].text
+
+
 # ---- Claude Code CLI (claude -p) ----
 
 import json
@@ -369,7 +415,8 @@ def test_claude_cli_builtin_mode_reads_vault_directly(monkeypatch, tmp_path):
     assert str(vault) not in read_dirs and str(vault / "imports") not in cmd  # 루트·카톡 원본은 안 연다
     assert fake_run.arg_after("--output-format") == "stream-json"
     system_prompt = fake_run.arg_after("--system-prompt")
-    assert f"{vault}/Daily Notes/YYYY-MM-DD.md" in system_prompt
+    assert f"`Daily Notes/…` → `{vault}/Daily Notes/…`" in system_prompt
+    assert f"`wiki/…` → `{vault}/wiki/…`" in system_prompt
     assert "{vault_dir}" not in system_prompt and "{wiki_dir}" not in system_prompt
 
 

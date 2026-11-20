@@ -70,7 +70,8 @@ class GeminiProvider:
         prompt: str,
         tools: List[Dict[str, Any]],
         tool_executor: ToolExecutor,
-        max_rounds: int = 3
+        max_rounds: int = 3,
+        require_tool: bool = False,
     ) -> str:
         genai_tool = genai_types.Tool(function_declarations=[
             genai_types.FunctionDeclaration(
@@ -88,12 +89,23 @@ class GeminiProvider:
 
         contents = [genai_types.Content(role="user", parts=[genai_types.Part.from_text(text=prompt)])]
 
+        # require_tool이면 첫 턴만 도구 호출을 강제한다(mode="ANY"). Flash-Lite는 "먼저 기록을
+        # 확인하라"는 프롬프트를 실행마다 따르기도 하고 안 따르기도 했다(2026-12-03 재생: 같은
+        # 프롬프트로 15건 중 11건 → 3건). 둘째 턴부터는 모델이 알아서 정한다.
+        first_config = genai_types.GenerateContentConfig(
+            tools=[genai_tool],
+            tool_config=genai_types.ToolConfig(
+                function_calling_config=genai_types.FunctionCallingConfig(mode="ANY")
+            ),
+            automatic_function_calling=genai_types.AutomaticFunctionCallingConfig(disable=True),
+        ) if require_tool else config
+
         response = None
-        for _ in range(max_rounds):
+        for round_no in range(max_rounds):
             response = self._client.models.generate_content(
                 model=GEMINI_MODEL,
                 contents=contents,
-                config=config
+                config=first_config if round_no == 0 else config
             )
             function_calls = response.function_calls or []
             if not function_calls:
@@ -108,8 +120,27 @@ class GeminiProvider:
             # (400 INVALID_ARGUMENT) — 허용되는 건 user/model뿐이라 user로 보낸다.
             contents.append(genai_types.Content(role="user", parts=response_parts))
 
-        logger.warning(f"[GeminiProvider] tool-use 루프가 max_rounds({max_rounds})를 다 쓰고도 안 끝남")
-        return response.text if response is not None else ""
+        # 상한을 다 썼는데 모델이 아직 도구를 부르고 있으면 response.text는 None이다 —
+        # 그대로 돌려주면 JSON 파싱이 실패해 같은 탐색을 처음부터 다시 한다. 도구를 끈
+        # 채로 한 번 더 불러서, 지금까지 읽은 것으로 답을 내게 한다.
+        logger.warning(f"[GeminiProvider] tool-use 루프가 max_rounds({max_rounds})를 다 써서 도구 없이 답을 받음")
+        # 도구만 끄면 빈 답이 온다(2026-12-02 실측). 마지막 도구 결과 턴에 지시를 덧붙인다 —
+        # user 턴을 하나 더 만들면 user가 두 번 연달아 와서 거부될 수 있다.
+        contents[-1].parts.append(genai_types.Part.from_text(
+            text="도구는 더 쓸 수 없습니다. 지금까지 확인한 내용만으로 처음 지시된 형식의 최종 답을 작성하세요."
+        ))
+        final = self._client.models.generate_content(
+            model=GEMINI_MODEL,
+            contents=contents,
+            config=genai_types.GenerateContentConfig(
+                tools=[genai_tool],
+                tool_config=genai_types.ToolConfig(
+                    function_calling_config=genai_types.FunctionCallingConfig(mode="NONE")
+                ),
+                automatic_function_calling=genai_types.AutomaticFunctionCallingConfig(disable=True),
+            ),
+        )
+        return final.text or ""
 
 
 def _claude_text(response) -> str:
@@ -144,7 +175,8 @@ class ClaudeProvider:
         prompt: str,
         tools: List[Dict[str, Any]],
         tool_executor: ToolExecutor,
-        max_rounds: int = 3
+        max_rounds: int = 3,
+        require_tool: bool = False,
     ) -> str:
         claude_tools = [
             {"name": t["name"], "description": t["description"], "input_schema": t["parameters"]}
@@ -153,12 +185,15 @@ class ClaudeProvider:
         messages = [{"role": "user", "content": prompt}]
 
         response = None
-        for _ in range(max_rounds):
+        for round_no in range(max_rounds):
+            # require_tool: 첫 턴만 도구 호출 강제 (GeminiProvider와 같은 이유).
+            extra = {"tool_choice": {"type": "any"}} if require_tool and round_no == 0 else {}
             response = self._client.messages.create(
                 model=CLAUDE_MODEL,
                 max_tokens=16000,
                 tools=claude_tools,
-                messages=messages
+                messages=messages,
+                **extra,
             )
             if response.stop_reason != "tool_use":
                 return _claude_text(response)
@@ -367,7 +402,8 @@ class ClaudeCliProvider:
         prompt: str,
         tools: List[Dict[str, Any]],
         tool_executor: ToolExecutor,
-        max_rounds: int = 3
+        max_rounds: int = 3,
+        require_tool: bool = False,
     ) -> str:
         """
         도구 실행은 이 프로세스가 아니라 CLI가 띄운 app.mcp_tool_server가 한다 — 그
@@ -379,6 +415,9 @@ class ClaudeCliProvider:
 
         CLAUDE_CLI_TOOLS=builtin이면 MCP 대신 내장 Read/Grep/Glob으로 볼트를 직접
         읽게 한다 (_generate_with_builtin_tools).
+
+        require_tool은 받기만 한다 — CLI에는 첫 턴 도구 강제 옵션이 없고, Sonnet은 프롬프트
+        지시만으로 기록을 찾아본다(재생 15건 중 10건).
         """
         if CLAUDE_CLI_TOOLS == "builtin":
             return self._generate_with_builtin_tools(prompt)

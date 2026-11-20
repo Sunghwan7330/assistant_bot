@@ -23,7 +23,7 @@ def _clean_dirs():
 
 def test_tool_specs_have_expected_names():
     names = {t["name"] for t in TOOL_SPECS}
-    assert names == {"read_daily_note", "read_wiki_page", "search_memory"}
+    assert names == {"read_daily_note", "read_wiki_page", "search_memory", "grep_records", "read_record", "list_records"}
 
 
 def test_execute_tool_read_daily_note_success():
