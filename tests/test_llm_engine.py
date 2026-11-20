@@ -116,7 +116,7 @@ class _FakeProvider:
         self.last_json_mode = json_mode
         return self.response_text
 
-    def generate_with_tools(self, prompt, tools, tool_executor, max_rounds=3):
+    def generate_with_tools(self, prompt, tools, tool_executor, max_rounds=3, require_tool=False):
         self.last_prompt = prompt
         self.last_tools = tools
         return self.response_text
@@ -240,7 +240,7 @@ async def test_process_user_message_passes_working_tool_executor(monkeypatch, tm
     class _ToolCallingProvider:
         available = True
 
-        def generate_with_tools(self, prompt, tools, tool_executor, max_rounds=3):
+        def generate_with_tools(self, prompt, tools, tool_executor, max_rounds=3, require_tool=False):
             captured["result"] = tool_executor("read_daily_note", {"date": "2026-08-15"})
             return '{"response_text": "확인했어요", "extracted_facts": [], "reminder_intent": null}'
 
@@ -306,7 +306,7 @@ class _FlakyToolProvider:
         self.success_text = success_text
         self.calls = 0
 
-    def generate_with_tools(self, prompt, tools, tool_executor, max_rounds=3):
+    def generate_with_tools(self, prompt, tools, tool_executor, max_rounds=3, require_tool=False):
         self.calls += 1
         if self.calls <= self.fail_times:
             raise RuntimeError("503 UNAVAILABLE")
@@ -827,3 +827,26 @@ async def test_daily_note_falls_back_when_claude_cli_reports_error_with_exit_zer
 
     assert result.is_fallback is True
     assert "session limit" not in result.markdown
+
+
+def test_needs_lookup_skips_only_short_acknowledgements():
+    assert not llm_engine.needs_lookup("ㅇㅇ")
+    assert not llm_engine.needs_lookup("내가 말한거 알아들었어?")
+    assert llm_engine.needs_lookup("요즘 운동 얼마나 했더라? 휴가 끝나면 다시 시작해야지")
+
+
+async def test_process_user_message_requires_a_lookup_for_real_messages(monkeypatch):
+    seen = {}
+
+    class _Provider:
+        available = True
+
+        def generate_with_tools(self, prompt, tools, tool_executor, max_rounds=3, require_tool=False):
+            seen["require_tool"], seen["max_rounds"] = require_tool, max_rounds
+            return '{"response_text": "ok", "extracted_facts": [], "reminder_intent": null}'
+
+    monkeypatch.setattr(llm_engine, "provider", _Provider())
+    await llm_engine.process_user_message("오늘 턱걸이 5회씩 8세트 했어", [], [], "2026-11-23")
+    assert seen == {"require_tool": True, "max_rounds": llm_engine.PROCESS_MESSAGE_MAX_ROUNDS}
+    await llm_engine.process_user_message("고마워", [], [], "2026-11-23")
+    assert seen["require_tool"] is False

@@ -384,6 +384,52 @@ def _process_message_fallback(date_str: str, response_text: str) -> Dict[str, An
     }
 
 
+# 대화 응답의 도구 왕복 상한. 원래 3이었는데 그건 "일기 한 편·위키 한 장"을 읽던 시절
+# 기준이고, grep_records로 찾고 read_record로 읽는 탐색은 그것만으로 두 번이 든다.
+PROCESS_MESSAGE_MAX_ROUNDS = 6
+
+
+# 이보다 짧은 메시지("ㅇㅇ", "고마워", "내가 말한거 알아들었어?")는 기록을 찾아볼 거리가 없다.
+LOOKUP_MIN_CHARS = 15
+
+
+def needs_lookup(user_text: str) -> bool:
+    """
+    provider에게 첫 턴에 도구를 반드시 쓰라고 할지. 프롬프트로만 시키면 약한 모델은 실행마다
+    따르다 말다 해서(Flash-Lite 재생에서 15건 중 11건 → 3건), 짧은 맞장구가 아니면 코드로 강제한다.
+    정정·소급 요청도 강제 대상이지만, 검색 한 번이 늘 뿐 답은 프롬프트가 1~2문장으로 묶어 둔다.
+    """
+    return len((user_text or "").strip()) >= LOOKUP_MIN_CHARS
+
+
+def build_process_message_prompt(
+    user_text: str,
+    chat_history: List[Dict[str, Any]],
+    today_facts: List[str],
+    date_str: str,
+    now: datetime,
+) -> str:
+    """
+    process_user_message가 provider에 보내는 프롬프트를 만든다.
+
+    따로 떼어 둔 이유는 scripts/replay_eval.py다. 과거 메시지를 그 시각 기준으로
+    재생할 때 이 함수를 그대로 불러서, 운영과 똑같은 프롬프트에 now만 바꿔 넣는다.
+    """
+    return f"{get_prompt('persona')}\n\n" + render_template(
+        get_prompt("process_message"),
+        wiki_profile=get_wiki_profile(),
+        current_time=now.strftime("%Y-%m-%d %H:%M:%S"),
+        current_date=date_str,
+        weekday=WEEKDAY_NAMES[now.weekday()],
+        facts_summary=_facts_by_recent_days(today_facts, date_str),
+        recent_history=_format_recent_history(chat_history),
+        user_text=user_text,
+        yesterday_note=_yesterday_note(date_str),
+        upcoming_occasions=get_upcoming_occasions(now.date()),
+        wiki_context=_format_wiki_context(user_text),
+    )
+
+
 async def process_user_message(
     user_text: str,
     chat_history: List[Dict[str, Any]],
@@ -401,24 +447,12 @@ async def process_user_message(
             date_str, "LLM API 키가 설정되지 않았습니다. .env 파일을 확인해 주세요."
         )
 
-    now = datetime.now()
-    prompt = f"{get_prompt('persona')}\n\n" + render_template(
-        get_prompt("process_message"),
-        wiki_profile=get_wiki_profile(),
-        current_time=now.strftime("%Y-%m-%d %H:%M:%S"),
-        current_date=date_str,
-        weekday=WEEKDAY_NAMES[now.weekday()],
-        facts_summary=_facts_by_recent_days(today_facts, date_str),
-        recent_history=_format_recent_history(chat_history),
-        user_text=user_text,
-        yesterday_note=_yesterday_note(date_str),
-        upcoming_occasions=get_upcoming_occasions(),
-        wiki_context=_format_wiki_context(user_text),
-    )
+    prompt = build_process_message_prompt(user_text, chat_history, today_facts, date_str, datetime.now())
 
     async def attempt() -> Dict[str, Any]:
         response_text = await asyncio.to_thread(
-            provider.generate_with_tools, prompt, tools=TOOL_SPECS, tool_executor=execute_tool
+            provider.generate_with_tools, prompt, tools=TOOL_SPECS, tool_executor=execute_tool,
+            max_rounds=PROCESS_MESSAGE_MAX_ROUNDS, require_tool=needs_lookup(user_text),
         )
         return parse_llm_json(response_text)
 

@@ -21,6 +21,11 @@ venv/bin/python -m pytest tests/test_database.py::test_reminder_lifecycle   # on
 # Logs
 tail -f logs/bot.out     # stdout/stderr of the process bot.sh manages
 tail -f logs/app.log     # the app's own daily-rotating logger (app/logger.py)
+
+# Replay past messages to compare providers/prompt versions (see "Replay eval" below)
+venv/bin/python scripts/replay_eval.py run --provider gemini --name gemini-v7 --jobs 1
+venv/bin/python scripts/replay_eval.py judge gemini-v7      # scored against eval_runs/reference
+venv/bin/python scripts/replay_eval.py report reference gemini-v7   # → eval_runs/report.md
 ```
 
 ## Architecture
@@ -255,9 +260,9 @@ Things a fresh read of the individual files won't make obvious:
   "last workout early September", while builtin read `wiki/health/운동.md` and got the real
   11/26 squat session. It costs ~15–30s per reply instead of ~10s, which the user accepted
   explicitly in exchange for quality. What keeps this safe and provider-neutral:
-  - **The prompt is unchanged.** `process_message.md` still names `read_daily_note` and the other
-    two tools; `app/prompts/cli_vault_guide.md`, appended to the system prompt, maps each of them to
-    a `Read`/`Grep` on a concrete path and describes the vault layout. That's why `llm_engine` still
+  - **The prompt is unchanged.** `process_message.md` still names `bot_tools`' tool names and
+    `wiki/…`-style paths; `app/prompts/cli_vault_guide.md`, appended to the system prompt, maps each
+    tool to `Read`/`Grep`/`Glob` and each path prefix to the real directory. That's why `llm_engine` still
     doesn't know which provider or mode is active. The facts-only-from-the-user-message rule holds
     for anything read this way too.
   - **Read-only, and confined to `wiki/`, `Daily Notes/`, `raw/`.** The tools are only
@@ -310,6 +315,40 @@ Things a fresh read of the individual files won't make obvious:
   other project's 02:00 cron, so today's and often yesterday's events simply aren't in it yet. The
   other case — the wiki hit something but the model wants more detail — needs no fallback, since wiki
   hits carry dates (`8/26 탕볶밥으로 점심`) and the model can just call `read_daily_note` next.
+- **Besides those three, `bot_tools` has `grep_records` / `read_record` / `list_records`, and every
+  provider is told to look things up before answering.** They are the provider-neutral equivalent of
+  the CLI's `Grep`/`Read`/`Glob` (`app/record_reader.py`), over the same three folders the builtin
+  CLI mode gets — `wiki/`, `Daily Notes/`, `raw/` — with paths written vault-relative
+  (`wiki/people/x.md`). `record_reader.resolve` realpaths every LLM-supplied path and refuses
+  anything outside those folders (vault root, its `AGENTS.md`, `imports/`) and `wiki/log.md`. The
+  "찾아보기" guidance lives in `process_message.md` (not in a provider-specific file), and the prompt
+  ends with a final checklist — placed last because a weak model obeys the end of a 33KB prompt far
+  more than its middle. Two code-level pieces exist because prompts alone weren't enough:
+  - **`require_tool`**: `llm_engine.needs_lookup` (≥ `LOOKUP_MIN_CHARS` = 15 chars) makes
+    `generate_with_tools` force a tool call on the **first round only** — Gemini `mode="ANY"`,
+    Claude API `tool_choice: any`; the CLI accepts and ignores it (Sonnet looks things up on its
+    own). Measured 2026-12-03: with identical prompts Flash-Lite looked things up in 11/15 replayed
+    messages on one run and 3/15 on the next; forced, 15/15 and the best scores of any version.
+  - **Gemini's last round**: when `max_rounds` (now `PROCESS_MESSAGE_MAX_ROUNDS` = 6) runs out
+    mid-search, one more call is made with tools set to `NONE` *and* an instruction text appended
+    to the last tool-result turn. Tools-off alone returned an empty string (measured), which then
+    failed JSON parsing and restarted the whole search.
+  `read_wiki_page` also strips a leading `wiki/`, because the model copies paths from
+  `grep_records` results and failed the same page three times in a row without it.
+- **Replay eval (`scripts/replay_eval.py`) is how prompt/provider changes get judged, not vibes.**
+  `run` replays `scripts/replay_cases.json` (15 real past messages + 1 synthetic) through the
+  production prompt builder (`llm_engine.build_process_message_prompt`, extracted for this) against
+  a per-run snapshot as of each message's arrival: a DB copy cut at that chat_log id, Daily Notes
+  before that date, raw cut at that line. The wiki can't be rolled back (the vault has no history),
+  so it leaks later facts — cases where that matters are marked ⚠, and one (머도쿠 progress,
+  answered from the future) was dropped. `eval_runs/reference` is CLI-builtin output; `judge` has
+  Sonnet (CLI builtin, inside the same snapshot, so it can check claims against the records instead
+  of calling everything unmentioned "invented") score memory/usefulness/tone and list errors. The
+  reference is a target, not ground truth. Judging is the expensive part (~20–30s per case on the
+  subscription; it exhausted the 5-hour limit once), and `judge` resumes only failed cases.
+  `eval_runs/` holds copies of the diary and chats and is gitignored — never commit it. Gemini is on
+  the free tier (15 req/min per model), so run with `--jobs 1`; the child already waits 20/40/60s
+  on 429.
 - **Three things in `search_wiki_content` look like bugs but are deliberate.** (1) It uses its own
   exclusion set (`_CONTENT_SEARCH_EXCLUDED`), *not* `search_wiki`'s `_EXCLUDED_FILENAMES`, and the
   two are near-opposites on purpose — `_index.md`/`index.md` are useless for filename matching but are

@@ -1,50 +1,22 @@
 ## 기록 보관소 직접 읽기
 
-사용자 턴의 지시문은 `read_daily_note` / `read_wiki_page` / `search_memory` 라는 도구 이름을 쓰지만,
-이 실행 환경에는 그 도구가 없다. 대신 Read / Grep / Glob으로 사용자의 기록 보관소를 직접 읽는다.
-지시문에서 그 도구를 쓰라고 한 자리에서는 아래 대응대로 하면 된다.
+사용자 턴의 지시문은 `read_daily_note` / `read_wiki_page` / `search_memory` / `grep_records` /
+`read_record` / `list_records` 라는 도구 이름을 쓰지만, 이 실행 환경에는 그 도구가 없다.
+대신 Read / Grep / Glob으로 같은 보관소를 직접 읽는다. 지시문의 경로 `wiki/…`, `Daily Notes/…`,
+`raw/…`는 아래 실제 경로로 바꿔 쓴다.
 
-- `read_daily_note("YYYY-MM-DD")` → Read `{vault_dir}/Daily Notes/YYYY-MM-DD.md`
-- `read_wiki_page("people/이름.md")` → Read `{wiki_dir}/people/이름.md`
-- `search_memory("키워드")` → Grep으로 `{wiki_dir}`를 먼저, 부족하면 `{vault_dir}/Daily Notes`와
-  `{vault_dir}/raw`까지 찾는다.
+- `wiki/…` → `{wiki_dir}/…`
+- `Daily Notes/…` → `{vault_dir}/Daily Notes/…`
+- `raw/…` → `{vault_dir}/raw/…`
 
-지시문의 다른 규칙은 이 도구들로 읽은 내용에도 똑같이 적용된다. 특히 **읽어 온 내용은
-`extracted_facts`에 넣지 않는다.** 사실은 오직 사용자의 최신 메시지에서만 나온다.
+도구 대응:
+- `grep_records(pattern, path)` → Grep
+- `read_record(path)`, `read_daily_note(date)`, `read_wiki_page(path)` → Read
+- `list_records(path)` → Glob
+- `search_memory(keyword)` → Grep으로 `{wiki_dir}`를 먼저, 부족하면 Daily Notes와 raw까지
 
-### 보관소 구조 (읽기 전용 — 쓰기 도구는 없다)
-
-열려 있는 건 아래 세 폴더뿐이다. 보관소 루트(`{vault_dir}`) 자체는 열려 있지 않으므로
-Grep/Glob의 path는 반드시 이 셋 중 하나로 준다.
-
-- `{wiki_dir}/` — 몇 달치 기록을 정리한 위키. 파일명이 곧 `[[위키링크]]` 이름이다.
-  - `index.md`: 카테고리별 목록과 최근 며칠 요약. 어디부터 볼지 모르겠으면 여기부터.
-  - `나.md`: 종합 프로필. 사용자 턴에 이미 통째로 들어 있으니 다시 읽지 않는다.
-  - `관찰노트.md`: 아직 정리되지 않은 관찰들.
-  - `people/`, `places/`, `groups/`, `health/`, `work/`, `goals/`, `schedule/`, `reflections/`
-    — 각 폴더의 `_index.md`에 그 카테고리 전체의 요약(날짜·메뉴·함께한 사람 등)이 있다.
-  - `log.md`는 위키 갱신 이력(150KB)이라 답변 재료가 아니다. 읽지 않는다.
-  - 위키는 매일 02:00에만 갱신되므로 **오늘과 어제 일은 대개 위키에 아직 없다.**
-- `{vault_dir}/Daily Notes/YYYY-MM-DD.md` — 하루 한 편의 정리된 일기 (2026-08-13부터).
-- `{vault_dir}/raw/YYYY-MM-DD.md` — 그날 봇과 나눈 대화 원문. `[USER]` 줄이 사용자의 실제 말이다.
-  정리된 일기에서 빠진 세부나 사용자가 쓴 표현 그대로가 필요할 때 본다.
-
-### 언제, 얼마나 찾아보나
-
-좋은 비서 답변의 재료를 찾는 게 목적이다. 사용자 턴에 미리 들어 있는 자료(프로필, 어제 일기,
-최근 사실)는 **출발점일 뿐**이다. 하루 일과를 보고하는 메시지라도, 거기 나온 사람·장소·건강·일·
-반복되는 활동 가운데 답변을 더 구체적으로 만들 만한 것을 한두 개 골라 기록을 확인한다.
-
-- 사람: 그 사람의 위키 페이지(`people/이름.md`)에서 관계와 최근 근황.
-- 건강·몸 상태: `health/` 페이지와 비슷한 일이 있었던 날의 일기(Grep으로 날짜를 찾는다).
-- 반복 활동(운동, 식사, 취미, 일): 지난번 기록과 비교하면 할 말이 생기는지.
-- 장소: `places/`에 전에 간 기록이 있는지.
-
-확인한 내용 중 이번 답변에 실제로 도움이 되는 것만 쓴다. 찾아봤다는 사실 자체를 늘어놓지
-않는다.
-
-- 큰 파일을 통째로 읽기보다 Grep으로 위치를 찾고 필요한 부분만 읽는다.
-- 대개 2~5번 찾아보면 충분하다. 인사나 "ㅇㅇ", "고마워" 같은 짧은 맞장구는 찾지 않고 바로 답한다.
-- 찾아도 없으면 없는 것이다. 기록에 없는 내용을 추측으로 채우지 않는다.
+열려 있는 건 이 세 폴더뿐이다. 보관소 루트(`{vault_dir}`) 자체는 열려 있지 않으므로
+Grep/Glob의 path는 반드시 셋 중 하나로 준다. `{wiki_dir}/log.md`는 위키 갱신 이력이라
+답변 재료가 아니다. 읽지 않는다.
 
 최종 출력은 사용자 턴이 지시한 JSON 하나뿐이다. 앞뒤에 설명을 붙이지 않는다.

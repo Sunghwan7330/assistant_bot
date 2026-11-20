@@ -104,6 +104,6 @@ def test_server_process_speaks_clean_jsonrpc_on_stdout(tmp_path):
     assert proc.returncode == 0, proc.stderr.decode("utf-8", "replace")
     responses = [json.loads(line) for line in proc.stdout.decode("utf-8").splitlines()]
     assert [r["id"] for r in responses] == [1, 2, 3]
-    assert {t["name"] for t in responses[1]["result"]["tools"]} == {"read_daily_note", "read_wiki_page", "search_memory"}
+    assert {t["name"] for t in responses[1]["result"]["tools"]} == {"read_daily_note", "read_wiki_page", "search_memory", "grep_records", "read_record", "list_records"}
     assert responses[2]["result"]["isError"] is False
     assert responses[2]["result"]["content"][0]["type"] == "text"

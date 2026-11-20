@@ -6,6 +6,11 @@ Gemini/Claude 양쪽 provider가 공유하는 tool 정의 + 실행 디스패처.
 "read_daily_note"/"read_wiki_page"/"search_memory"가 뭘 하는 도구인지는 여기
 한 곳에만 적혀있다.
 
+grep_records / read_record / list_records는 기록 보관소(위키·Daily Notes·raw)를
+줄 단위로 훑는 범용 도구다 — Claude CLI의 Grep/Read/Glob에 해당한다. 앞의 세 도구만으로는
+"한 편·한 장·키워드 하나"밖에 볼 수 없어서 모델이 기록을 탐색하지 못했다
+(app/record_reader.py 독스트링 참고).
+
 실제 파일 읽기는 obsidian_writer.py/wiki_reader.py에 있고, 여기서는 그 결과를
 LLM에게 돌려줄 문자열로 포장하는 역할만 한다. execute_tool()은 절대 예외를
 밖으로 던지지 않는다 — 실패도 LLM이 읽고 반응할 수 있는 텍스트 결과로 돌려줘야
@@ -15,6 +20,7 @@ from typing import Any, Dict
 
 from app.logger import logger
 from app.obsidian_writer import read_daily_note, search_daily_notes
+from app.record_reader import grep_records, list_records, read_record
 from app.wiki_reader import read_wiki_page, search_wiki_content
 
 # 로그 한 줄에 남길 도구 결과 미리보기 길이. 위키 페이지 전문이 그대로 들어오면
@@ -85,6 +91,56 @@ TOOL_SPECS = [
             "required": ["keyword"],
         },
     },
+    {
+        "name": "grep_records",
+        "description": (
+            "기록 보관소에서 정규식(또는 단어)에 맞는 줄을 찾는다. 결과는 `경로:줄번호: 내용`. "
+            "Daily Notes/raw는 최근 날짜부터 나온다. 여러 표현을 한 번에 찾으려면 |로 묶어라 "
+            "(예: \"발치|사랑니\", \"턱걸이|풀업\"). 찾은 줄의 앞뒤가 더 필요하면 read_record로 "
+            "그 파일의 해당 줄 근처를 읽어라."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "pattern": {"type": "string", "description": "정규식 또는 단어 (대소문자 무시)"},
+                "path": {
+                    "type": "string",
+                    "description": (
+                        "찾을 범위. \"wiki\", \"Daily Notes\", \"raw\" 중 하나 또는 그 하위 경로 "
+                        "(예: \"wiki/people\", \"wiki/health/운동.md\"). 기본은 \"wiki\"."
+                    ),
+                },
+            },
+            "required": ["pattern"],
+        },
+    },
+    {
+        "name": "read_record",
+        "description": (
+            "기록 보관소의 파일 하나를 줄 번호와 함께 읽는다 (한 번에 최대 300줄). "
+            "경로는 보관소 기준 (예: \"wiki/people/전학봉.md\", \"Daily Notes/2026-11-30.md\", "
+            "\"raw/2026-11-30.md\")."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "보관소 기준 파일 경로"},
+                "start_line": {"type": "integer", "description": "몇 번째 줄부터 읽을지 (기본 1)"},
+            },
+            "required": ["path"],
+        },
+    },
+    {
+        "name": "list_records",
+        "description": "기록 보관소 폴더의 파일·하위 폴더 목록을 본다 (예: \"wiki/people\", \"wiki/health\").",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "\"wiki\", \"Daily Notes\", \"raw\" 또는 그 하위 폴더"},
+            },
+            "required": ["path"],
+        },
+    },
 ]
 
 
@@ -142,10 +198,25 @@ def _dispatch(name: str, args: Dict[str, Any]) -> str:
             content = read_daily_note(args["date"])
             return content if content is not None else f"{args['date']} 날짜의 Daily Note가 없습니다."
         if name == "read_wiki_page":
-            content = read_wiki_page(args["path"])
-            return content if content is not None else f"'{args['path']}' 위키 페이지가 없습니다."
+            # grep_records 등 보관소 도구는 "wiki/people/x.md"처럼 보관소 기준 경로를 쓰고 이
+            # 도구는 위키 기준 경로를 쓴다. 모델이 앞쪽 결과의 경로를 그대로 넘기면 매번
+            # "없음"이 나서(2026-12-02 재생에서 같은 페이지를 세 번 실패) 둘 다 받는다.
+            path = args["path"].strip()
+            if path.startswith("wiki/"):
+                path = path[len("wiki/"):]
+            content = read_wiki_page(path)
+            return content if content is not None else (
+                f"'{args['path']}' 위키 페이지가 없습니다. list_records(\"wiki/people\")처럼 "
+                "폴더 목록을 보거나 grep_records로 이름을 찾아보세요."
+            )
         if name == "search_memory":
             return _search_memory(args["keyword"])
+        if name == "grep_records":
+            return grep_records(args["pattern"], args.get("path") or "wiki")
+        if name == "read_record":
+            return read_record(args["path"], args.get("start_line") or 1)
+        if name == "list_records":
+            return list_records(args.get("path") or "wiki")
         return f"알 수 없는 도구입니다: {name}"
     except Exception as e:
         return f"도구 실행 중 오류가 발생했습니다: {e}"

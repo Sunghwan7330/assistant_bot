@@ -1,0 +1,19 @@
+[
+  {"id": "report-pullup",      "chat_log_id": 1267, "why": "평일 일과 보고. 운동(턱걸이)을 지난 기록과 비교할 수 있는지"},
+  {"id": "report-coex-date",   "chat_log_id": 1245, "why": "여자친구·장소·영화가 섞인 긴 보고. 사람·장소 위키 활용"},
+  {"id": "report-wedding",     "chat_log_id": 1329, "why": "전 직장 동료 6명. 이름·직함을 틀리지 않는지"},
+  {"id": "report-wisdom-tooth","chat_log_id": 1344, "why": "건강 이벤트(사랑니 발치) + 일상"},
+  {"id": "report-after-dental","chat_log_id": 1354, "why": "발치 다음 날. 어제 기록과 이어지는지"},
+  {"id": "report-game-upload", "chat_log_id": 1357, "why": "사이드 프로젝트 소식. work/ 위키 활용"},
+  {"id": "mood-stock-drop",    "chat_log_id": 1289, "why": "주가 급락으로 우울. 11/6 코스피 급락 기록과 연결할 수 있는지"},
+  {"id": "mood-followup",      "chat_log_id": 1291, "why": "감정 토로 후속. 짧고 공감적인 답이어야 함"},
+  {"id": "health-bleeding",    "chat_log_id": 1349, "why": "짧은 건강 질문. 실용 정보 정확성"},
+  {"id": "recall-wedding-date","chat_log_id": 1172, "why": "일정 회상 질문(schedule/). ⚠ 위키에 11/22 결혼식 이후 내용이 섞여 있음"},
+  {"id": "recall-restaurant",  "chat_log_id": 1113, "why": "모호한 장소 회상(지난달 가족공원 돈가스집)"},
+  {"id": "recall-car",         "chat_log_id": 1220, "why": "주제 전체 회상(차량 정보). ⚠ 위키에 이 대화 뒤의 정정이 반영돼 있음"},
+  {"id": "retro-razor",        "chat_log_id": 1213, "why": "과거 날짜 소급 기록. target_date를 맞히는지"},
+  {"id": "correction-venue",   "chat_log_id": 1331, "why": "정정 요청. 짧게 확인하고 정정 사실만 뽑는지"},
+  {"id": "recall-exercise",    "at": "2026-12-02 21:00:00",
+   "text": "요즘 운동 얼마나 했더라? 휴가 끝나면 다시 시작해야 할 것 같은데",
+   "why": "가상 질문. 위키 health/운동.md를 찾아보는지"}
+]
