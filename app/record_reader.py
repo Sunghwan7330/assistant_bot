@@ -22,6 +22,10 @@ from app.file_utils import read_text_file
 # 위키 갱신 이력(150KB+). 거의 모든 키워드에 걸리는데 답변 재료가 아니다.
 _EXCLUDED_FILES = {"log.md"}
 MAX_GREP_MATCHES = 40
+# 파일 하나가 결과를 독차지하지 않게. 파일 안에서는 **뒤쪽 줄**을 남긴다 — 위키 페이지는
+# 날짜순으로 덧붙여지므로 뒤가 최근이다. 앞에서부터 40줄을 자르던 때는 "요즘 운동 얼마나
+# 했더라?"에 43줄이 걸려 마지막 3줄(11/26 스쿼트 포함)이 잘리고, 모델은 11/18을 최근이라고 답했다.
+MAX_MATCHES_PER_FILE = 12
 MAX_LINE_CHARS = 300
 MAX_READ_LINES = 300
 _LABEL = "[Records]"
@@ -98,27 +102,32 @@ def grep_records(pattern: str, path: str = "wiki") -> str:
     if not files:
         return f"'{shown}' 경로가 없습니다."
 
-    matches, total = [], 0
+    matches, total, clipped_files = [], 0, 0
     for full, shown_file in files:
         content = read_text_file(full, _LABEL)
         if content is None:
             continue
-        for no, line in enumerate(content.splitlines(), 1):
-            if regex.search(line):
-                total += 1
-                if len(matches) < MAX_GREP_MATCHES:
-                    text = line.strip()
-                    if len(text) > MAX_LINE_CHARS:
-                        # 아주 긴 줄은 첫 매칭 주변만 보여준다.
-                        m = regex.search(text)
-                        start = max(0, m.start() - MAX_LINE_CHARS // 2)
-                        text = ("…" if start else "") + text[start:start + MAX_LINE_CHARS] + "…"
-                    matches.append(f"{shown_file}:{no}: {text}")
+        hits = [(no, line) for no, line in enumerate(content.splitlines(), 1) if regex.search(line)]
+        total += len(hits)
+        if len(hits) > MAX_MATCHES_PER_FILE:
+            clipped_files += 1
+            hits = hits[-MAX_MATCHES_PER_FILE:]
+        for no, line in hits:
+            if len(matches) >= MAX_GREP_MATCHES:
+                break
+            text = line.strip()
+            if len(text) > MAX_LINE_CHARS:
+                # 아주 긴 줄은 첫 매칭 주변만 보여준다.
+                m = regex.search(text)
+                start = max(0, m.start() - MAX_LINE_CHARS // 2)
+                text = ("…" if start else "") + text[start:start + MAX_LINE_CHARS] + "…"
+            matches.append(f"{shown_file}:{no}: {text}")
     if not matches:
         return f"'{shown}'에서 '{pattern}'에 맞는 줄이 없습니다."
     head = f"'{shown}'에서 '{pattern}' {total}줄"
     if total > len(matches):
-        head += f" (앞의 {len(matches)}줄만 표시 — 날짜 폴더는 최근 것부터. 더 좁은 경로나 검색어로 다시 찾으세요)"
+        head += (f" 중 {len(matches)}줄만 표시 — 파일마다 뒤쪽(최근) 줄 우선, 날짜 폴더는 최근 날짜부터."
+                 " 더 보려면 경로를 좁히거나 read_record로 그 파일을 읽으세요")
     return head + ":\n" + "\n".join(matches)
 
 

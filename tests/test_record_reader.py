@@ -79,3 +79,13 @@ def test_tools_are_wired_through_execute_tool():
     assert "11/26" in execute_tool("read_record", {"path": "wiki/health/운동.md"})
     assert "운동.md" in execute_tool("list_records", {"path": "wiki/health"})
     assert "스쿼트" in execute_tool("grep_records", {"pattern": "스쿼트"})  # path 기본값 wiki
+
+
+def test_grep_keeps_the_latest_lines_of_a_long_file():
+    # 위키는 날짜순으로 덧붙여진다 — 잘라야 한다면 오래된 앞쪽을 자른다.
+    lines = [f"- 11/{d:02d} 스쿼트" for d in range(1, 27)]
+    _write(os.path.join(WIKI_DIR, "health", "운동.md"), "\n".join(lines) + "\n")
+    out = record_reader.grep_records("스쿼트", "wiki/health")
+    assert "11/26" in out and "11/01" not in out
+    assert out.count("\n") == record_reader.MAX_MATCHES_PER_FILE
+    assert "뒤쪽(최근) 줄 우선" in out

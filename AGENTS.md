@@ -335,6 +335,16 @@ Things a fresh read of the individual files won't make obvious:
     failed JSON parsing and restarted the whole search.
   `read_wiki_page` also strips a leading `wiki/`, because the model copies paths from
   `grep_records` results and failed the same page three times in a row without it.
+  The JSON reply also carries **`record_notes`** (written before `response_text`): the 1–3
+  concrete facts, with sources, that the answer will use. Nothing reads it — the bot ignores the
+  key, and it is never stored as a fact — it exists because making Flash-Lite write its evidence
+  down first cut judged factual errors from 5–6 to 1–2 per 15 replays (invented "지난주부터 챙겨온
+  습관"-style backstory mostly disappeared). Forcing a tool call on the first **two** rounds was
+  tried (v10, 2026-12-03) and made things worse — more lookups, more misread records (8 errors) —
+  so `require_tool` stays first-round only; "look up each person/topic separately" in the prompt
+  is what raised memory use instead. `grep_records` keeps each file's **last** 12 matching lines
+  (wiki pages are append-ordered, so the tail is the recent end); cutting from the front hid the
+  11/26 workout behind 40 older lines.
 - **Replay eval (`scripts/replay_eval.py`) is how prompt/provider changes get judged, not vibes.**
   `run` replays `scripts/replay_cases.json` (15 real past messages + 1 synthetic) through the
   production prompt builder (`llm_engine.build_process_message_prompt`, extracted for this) against
