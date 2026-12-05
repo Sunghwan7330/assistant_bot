@@ -494,6 +494,7 @@ async def evaluate_proactive_checkin(
         get_prompt("proactive_checkin"),
         wiki_profile=get_wiki_profile(),
         current_time=now.strftime("%Y-%m-%d %H:%M:%S"),
+        weekday=WEEKDAY_NAMES[now.weekday()],
         checkin_topic=checkin_topic,
         facts_summary=_format_facts(today_facts, "없음"),
         recent_history=_format_recent_history(chat_history),
