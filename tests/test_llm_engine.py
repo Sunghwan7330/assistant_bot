@@ -584,11 +584,11 @@ def test_recent_comparable_searches_by_the_specific_keyword_that_matched_today(c
 
 def test_recent_comparable_skips_today_and_later_notes(clean_daily_notes):
     # 소급 갱신 중이면 오늘 이후 일기가 이미 있을 수 있는데, 그건 비교 대상이 아니다.
-    _write_daily_note("2026-09-14", "- 점심 식사로 천미향에서 탕볶밥을 먹음.")
-    _write_daily_note("2026-09-20", "- 점심 식사로 파스타를 먹음.")
-    _write_daily_note("2026-09-10", "- 점심 식사로 카레마치에서 믹스카츠카레를 먹음.")
+    _write_daily_note("2026-09-14", "- 퇴근 후 운동으로 데드리프트 7세트를 함.")
+    _write_daily_note("2026-09-20", "- 퇴근 후 운동으로 스탭퍼 30분을 함.")
+    _write_daily_note("2026-09-10", "- 퇴근 후 운동으로 스탭퍼 45분을 진행함.")
 
-    hint = llm_engine._recent_comparable(["점심 순대국밥"], "2026-09-14")
+    hint = llm_engine._recent_comparable(["운동으로 턱걸이"], "2026-09-14")
 
     assert "2026-09-10" in hint
     assert "2026-09-14" not in hint
@@ -612,7 +612,20 @@ def test_recent_comparable_returns_placeholder_when_nothing_to_compare(clean_dai
     assert hint == llm_engine.NO_COMPARABLE
 
 
-def test_recent_comparable_caps_number_of_topics(clean_daily_notes):
+def test_recent_comparable_excludes_meal_menus(clean_daily_notes):
+    # 메뉴 비교("지난번엔 삶은 계란, 오늘은 그릭요거트")는 사용자에게 쓸모가 없다.
+    _write_daily_note(
+        "2026-09-10",
+        "- 점심 식사로 카레마치에서 믹스카츠카레를 먹음.\n- 저녁 식사로 삼겹살을 구워 먹음.",
+    )
+
+    hint = llm_engine._recent_comparable(["점심 순대국밥", "저녁 파스타"], "2026-09-14")
+
+    assert hint == llm_engine.NO_COMPARABLE
+
+
+def test_recent_comparable_caps_number_of_topics(clean_daily_notes, monkeypatch):
+    monkeypatch.setattr(llm_engine, "MAX_COMPARABLE_TOPICS", 1)
     _write_daily_note(
         "2026-09-10",
         "- **07:40** 기상. 아침으로 그릭요거트를 먹고 출근.\n"
@@ -625,7 +638,7 @@ def test_recent_comparable_caps_number_of_topics(clean_daily_notes):
         ["08:00 기상", "점심 순대국밥", "저녁 파스타", "운동으로 턱걸이"], "2026-09-14"
     )
 
-    # 네 항목이 다 걸려도 후보는 상한까지만 — 체크인은 어차피 하나만 골라 말한다.
+    # 여러 항목이 걸려도 후보는 상한까지만 — 체크인은 어차피 하나만 골라 말한다.
     assert len(hint.splitlines()) == llm_engine.MAX_COMPARABLE_TOPICS
 
 
@@ -754,13 +767,13 @@ def test_recent_comparable_skips_section_headings(clean_daily_notes):
     # 09-10(목)로 둔다 — 오늘(09-14, 월)과 같은 평일이어야 평일/주말 필터에 걸리지 않는다.
     _write_daily_note(
         "2026-09-10",
-        "---\ndate: 2026-09-10\n---\n\n## 🍱 점심\n- 점심 식사로 어제 먹고 남은 치킨을 먹음.",
+        "---\ndate: 2026-09-10\n---\n\n## 🏃 운동\n- 퇴근 후 운동으로 스탭퍼 45분을 진행함.",
     )
 
-    hint = llm_engine._recent_comparable(["점심으로 순대국밥"], "2026-09-14")
+    hint = llm_engine._recent_comparable(["운동으로 턱걸이"], "2026-09-14")
 
-    assert "치킨" in hint
-    assert "🍱" not in hint
+    assert "스탭퍼" in hint
+    assert "🏃" not in hint
 
 
 def test_is_comparable_line_rejects_headings_and_stubs():
