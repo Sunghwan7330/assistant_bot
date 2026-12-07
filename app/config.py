@@ -61,13 +61,19 @@ PROMPTS_DIR = Path(__file__).resolve().parent / "prompts"
 # 로그 기준 체크인 후 60분 내 응답은 아침 18/25·점심 17/28로 준수했는데 저녁(18:30)만
 # 9/23에 중앙 지연 93분이었다 — 그 시각엔 아직 퇴근 중이라 "나중에"가 되고, 정작 저녁
 # 이야기는 20~22시에 몰려서 들어왔다. 그래서 저녁 체크인을 20:30으로 옮겼다.
-# 밤 체크인은 "하루 마무리 회고"라는 주제 문자열로 prompts/proactive_checkin.md의
-# 전용 분기를 켠다 — 나머지 셋과 달리 질문 하나(기억에 남는 일/기분)를 허용한다.
+#
+# 네 체크인은 역할이 다르다 (주제 문자열이 prompts/proactive_checkin.md의 분기 키다).
+# 2026-11-29~12-07 기준 사용자 메시지의 대부분이 20시~새벽 1시에 하루치를 몰아서
+# 들어왔고, 09:00·12:30·20:30 체크인은 거의 답을 못 받으면서 서로 비슷한 말을
+# 반복했다(12/4엔 네 번 다 "연차 마지막 날 ~이네요"로 시작). 그래서:
+# - 아침은 묻는 대신 알려주는 브리핑,
+# - 점심·저녁은 오늘 사용자가 한 마디도 안 했으면 LLM 호출 없이 건너뛰고(skip_if_silent),
+# - 밤은 "기분이 어땠냐" 대신 내일을 준비하는 질문 — 9일간 감정 질문 응답이 0건이었다.
 CHECKIN_SCHEDULES = [
-    {"name": "morning_checkin", "hour": 9, "minute": 0, "topic": "출근 및 하루 시작 레포트"},
-    {"name": "lunch_checkin", "hour": 12, "minute": 30, "topic": "점심 식사 메뉴 확인"},
-    {"name": "evening_checkin", "hour": 20, "minute": 30, "topic": "퇴근 후 저녁 일정 확인"},
-    {"name": "night_checkin", "hour": 22, "minute": 30, "topic": "하루 마무리 회고"},
+    {"name": "morning_checkin", "hour": 9, "minute": 0, "topic": "아침 브리핑"},
+    {"name": "lunch_checkin", "hour": 12, "minute": 30, "topic": "낮 대화 이어가기", "skip_if_silent": True},
+    {"name": "evening_checkin", "hour": 20, "minute": 30, "topic": "저녁 대화 이어가기", "skip_if_silent": True},
+    {"name": "night_checkin", "hour": 22, "minute": 30, "topic": "내일 준비"},
 ]
 
 # 위키 갱신 상태 점검 시각. 볼트 cron(02:00)이 끝난 뒤여야 한다.
