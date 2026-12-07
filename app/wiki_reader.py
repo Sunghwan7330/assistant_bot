@@ -44,6 +44,13 @@ _OCCASION_DESC_CHARS = 90
 # 달력 표기는 선택값으로 두고 없으면 양력으로 본다.
 _RECURRING_HEAD = re.compile(r"\**\s*(\d{1,2})-(\d{1,2})\s*\**\s*(?:\((양력|음력)\))?\s*\**\s*:\s*")
 _ONEOFF_LINE = re.compile(r"^\s*-\s*(\d{4})-(\d{1,2})-(\d{1,2})\b[^:]*:\s*(.+)$")
+# 여러 날에 걸친 일정(휴가·출장 등): `- 2026-11-30 (월) ~ 2026-12-04 (금): 연차 휴가`.
+# 끝 날짜의 연도는 생략 가능(`~ 12-04`). _ONEOFF_LINE보다 먼저 본다 — 그쪽은 시작일만
+# 읽으므로, 기간 일정이 시작일 다음 날부터 목록에서 사라져 2026-12-03 체크인이 휴가
+# 기간을 추측하다 "연차 마지막 날"이라고 하루 일찍 말했다.
+_RANGE_LINE = re.compile(
+    r"^\s*-\s*(\d{4})-(\d{1,2})-(\d{1,2})\b[^:~]*~\s*(?:(\d{4})-)?(\d{1,2})-(\d{1,2})\b[^:]*:\s*(.+)$"
+)
 _WEEKDAYS = ["월", "화", "수", "목", "금", "토", "일"]
 
 # 한 줄에 반복 기념일이 여러 개 이어 붙어 있을 때 항목을 가르는 구분자.
@@ -208,6 +215,22 @@ def _parse_occasions(today: date) -> List[Dict[str, Any]]:
                                       "kind": entry["kind"], "source": entry["source"]})
                 continue
 
+            ranged = _RANGE_LINE.match(line)
+            if ranged:
+                y1, m1, d1, y2, m2, d2, desc = ranged.groups()
+                try:
+                    start = date(int(y1), int(m1), int(d1))
+                    end = date(int(y2 or y1), int(m2), int(d2))
+                except ValueError:
+                    continue
+                if end < start:  # 연말을 넘기는 기간에 끝 연도를 생략한 경우
+                    try:
+                        end = end.replace(year=end.year + 1)
+                    except ValueError:
+                        continue
+                found.append({"date": start, "end": end, "desc": desc, "kind": None, "source": None})
+                continue
+
             oneoff = _ONEOFF_LINE.match(line)
             if oneoff:
                 year, month, day, desc = oneoff.groups()
@@ -243,6 +266,42 @@ def _first_wikilink(desc: str) -> str:
     return match.group(1).strip() if match else ""
 
 
+def _fmt_day(d: date) -> str:
+    return f"{d.isoformat()} {_WEEKDAYS[d.weekday()]}"
+
+
+def _week_phrase(when: date, today: date) -> str:
+    """
+    "이번 주 O요일"/"다음 주 O요일"을 코드가 정해서 붙인다(주는 월요일 시작).
+    LLM에게 D-n만 주면 주 단위 표현을 스스로 만들다 틀린다 — 2026-12-07(월) 체크인이
+    D-7인 12/14(월) 기일을 "이번 주 월요일(14일)"이라고 했다. 오늘·내일과 2주 이상
+    떨어진 날은 붙이지 않는다(D-n과 날짜로 충분하다).
+    """
+    days_left = (when - today).days
+    if days_left <= 1:
+        return ""
+    week_gap = (when - timedelta(days=when.weekday()) - (today - timedelta(days=today.weekday()))).days // 7
+    name = _WEEKDAYS[when.weekday()]
+    if week_gap == 0:
+        return f", 이번 주 {name}요일"
+    if week_gap == 1:
+        return f", 다음 주 {name}요일"
+    return ""
+
+
+def _ongoing_line(start: date, end: date, today: date, desc: str) -> str:
+    """기간 일정이 오늘 진행 중일 때의 한 줄. 며칠째인지, 마지막 날이 언제인지 박아준다."""
+    total = (end - start).days + 1
+    nth = (today - start).days + 1
+    if today == end:
+        tail = "오늘이 마지막 날"
+    elif (end - today).days == 1:
+        tail = f"내일({_fmt_day(end)})이 마지막 날"
+    else:
+        tail = f"마지막 날 {_fmt_day(end)}"
+    return f"- 진행 중 ({_fmt_day(start)} ~ {_fmt_day(end)}, {total}일 중 {nth}일째, {tail}): {desc}"
+
+
 def get_upcoming_occasions(today: Optional[date] = None,
                            horizon_days: int = UPCOMING_HORIZON_DAYS) -> str:
     """
@@ -261,7 +320,10 @@ def get_upcoming_occasions(today: Optional[date] = None,
     today = today or date.today()
     horizon = today + timedelta(days=horizon_days)
 
-    upcoming = [o for o in _parse_occasions(today) if today <= o["date"] <= horizon]
+    upcoming = [
+        o for o in _parse_occasions(today)
+        if today <= o["date"] <= horizon or (o.get("end") and o["date"] <= today <= o["end"])
+    ]
     if not upcoming:
         return NO_UPCOMING_OCCASIONS
 
@@ -284,14 +346,21 @@ def get_upcoming_occasions(today: Optional[date] = None,
             continue
         seen.add(key)
 
+        end = occasion.get("end")
+        if end and when <= today:
+            lines.append(_ongoing_line(when, end, today, desc))
+            continue
+
         days_left = (when - today).days
         label = "오늘" if days_left == 0 else ("내일" if days_left == 1 else f"D-{days_left}")
         lunar_note = (
             f" (음력 {occasion['source']}을 올해 양력으로 환산)"
             if occasion["kind"] == "음력" else ""
         )
+        span = f" ~ {_fmt_day(end)}까지" if end else ""
         lines.append(
-            f"- {label} ({when.isoformat()} {_WEEKDAYS[when.weekday()]}): {desc}{lunar_note}"
+            f"- {label} ({when.isoformat()} {_WEEKDAYS[when.weekday()]}{_week_phrase(when, today)}{span}): "
+            f"{desc}{lunar_note}"
         )
 
     return "\n".join(lines)

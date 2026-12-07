@@ -391,7 +391,7 @@ def test_upcoming_occasions_ignores_unparseable_lines():
 
     result = get_upcoming_occasions(date(2026, 9, 14))
 
-    assert result.splitlines() == [f"- D-2 (2026-09-16 수): [[김승수]] 생일"]
+    assert result.splitlines() == [f"- D-2 (2026-09-16 수, 이번 주 수요일): [[김승수]] 생일"]
 
 
 def test_upcoming_occasions_splits_multiple_entries_on_one_line():
@@ -409,7 +409,7 @@ def test_upcoming_occasions_splits_multiple_entries_on_one_line():
     # 그리고 앞 항목의 설명에 뒤 항목의 날짜가 남아 있으면 안 된다 — 계산된 D-n 옆에
     # 계산 안 된 날짜를 같이 넘기는 게 이 함수가 없애려던 바로 그 문제다.
     first = get_upcoming_occasions(date(2026, 11, 8))
-    assert first == "- D-2 (2026-11-10 화): [[김성훈]] 생일"
+    assert first == "- D-2 (2026-11-10 화, 다음 주 화요일): [[김성훈]] 생일"
 
 
 def test_upcoming_occasions_ignores_dates_inside_description():
@@ -431,7 +431,7 @@ def test_upcoming_occasions_does_not_read_oneoff_line_as_recurring():
 
     result = get_upcoming_occasions(date(2026, 11, 20))
 
-    assert result.splitlines() == ["- D-2 (2026-11-22 일): [[김형주]] 결혼식"]
+    assert result.splitlines() == ["- D-2 (2026-11-22 일, 이번 주 일요일): [[김형주]] 결혼식"]
 
 
 def test_upcoming_occasions_truncates_long_description():
@@ -453,3 +453,48 @@ def test_upcoming_occasions_does_not_truncate_inside_a_wikilink():
     assert line.count("[[") == line.count("]]")
     assert "[[박부" not in line
     assert line.endswith("…")
+
+
+def test_upcoming_occasions_labels_next_week_explicitly():
+    # 실제 사고 회귀: 2026-12-07(월) 체크인이 D-7인 12/14(월) 기일을 "이번 주 월요일"이라 했다.
+    _write("schedule/기념일.md", "- 12-14: 외할머니 기일")
+
+    result = get_upcoming_occasions(date(2026, 12, 7))
+
+    assert "다음 주 월요일" in result
+    assert "이번 주" not in result
+
+
+def test_upcoming_occasions_labels_this_week():
+    _write("schedule/일정.md", "- 2026-12-11 (금): 팀 회식")
+
+    result = get_upcoming_occasions(date(2026, 12, 7))
+
+    assert "이번 주 금요일" in result
+
+
+def test_upcoming_occasions_shows_ongoing_range_with_last_day():
+    # 실제 사고 회귀: 휴가가 12/4까지인데 12/3 체크인이 "연차 마지막 날"이라 했다.
+    _write("schedule/일정.md", "- 2026-11-30 (월) ~ 2026-12-04 (금): 연차 휴가")
+
+    result = get_upcoming_occasions(date(2026, 12, 3))
+
+    assert "진행 중" in result
+    assert "5일 중 4일째" in result
+    assert "내일(2026-12-04 금)이 마지막 날" in result
+    assert "연차 휴가" in result
+
+
+def test_upcoming_occasions_range_last_day_and_after():
+    _write("schedule/일정.md", "- 2026-11-30 (월) ~ 12-04 (금): 연차 휴가")
+
+    assert "오늘이 마지막 날" in get_upcoming_occasions(date(2026, 12, 4))
+    assert get_upcoming_occasions(date(2026, 12, 5)) == NO_UPCOMING_OCCASIONS
+
+
+def test_upcoming_occasions_future_range_shows_end():
+    _write("schedule/일정.md", "- 2026-12-24 (목) ~ 2026-12-27 (일): 제주 여행")
+
+    result = get_upcoming_occasions(date(2026, 12, 21))
+
+    assert "D-3 (2026-12-24 목, 이번 주 목요일 ~ 2026-12-27 일까지)" in result
