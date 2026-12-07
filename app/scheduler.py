@@ -258,6 +258,15 @@ def _schedule_checkin_retry(topic: str) -> None:
     )
 
 
+def _skips_when_silent(topic: str) -> bool:
+    """이 주제의 체크인이 '오늘 사용자가 아무 말도 안 했으면 건너뛰기' 대상인지."""
+    return any(s["topic"] == topic and s.get("skip_if_silent") for s in CHECKIN_SCHEDULES)
+
+
+def _user_spoke_today(date_str: str) -> bool:
+    return any(log["sender"] == "user" for log in get_today_chat_logs(date_str))
+
+
 async def run_proactive_checkin_job(topic: str, is_retry: bool = False):
     if not _can_send():
         logger.info(f"[Scheduler]: Target chat_id not set yet. Skipping checkin: {topic}")
@@ -265,6 +274,11 @@ async def run_proactive_checkin_job(topic: str, is_retry: bool = False):
 
     try:
         date_str = datetime.now().strftime(DATE_FORMAT)
+        # 답이 안 올 게 뻔한 체크인은 LLM에게 묻지도 않는다 — 프롬프트로 "보내지 마"를
+        # 맡기면 모델은 거의 항상 뭔가 보내고, 그게 하루 네 번의 비슷한 인사가 됐다.
+        if _skips_when_silent(topic) and not _user_spoke_today(date_str):
+            logger.info(f"[Scheduler]: 오늘 사용자 메시지가 없어 체크인 건너뜀: {topic}")
+            return
         decision = await evaluate_proactive_checkin(topic, get_today_facts(date_str), get_recent_chat_logs(limit=10))
 
         # "보내지 않기로 판단함"과 "판단 자체를 못 함"은 다르다. 전자는 정상 동작이라

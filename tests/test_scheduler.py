@@ -586,3 +586,42 @@ async def test_successful_checkin_still_sends_after_retry_support(monkeypatch):
     await scheduler.run_proactive_checkin_job("점심 식사 메뉴 확인", is_retry=True)
 
     assert sent == ["점심 뭐 드셨어요?"]
+
+
+# --- 사용자가 오늘 아무 말도 안 했으면 낮·저녁 체크인은 LLM 호출 없이 건너뛴다 -----
+
+
+async def _run_checkin_with_today_logs(monkeypatch, topic, today_logs):
+    called = []
+
+    async def fake_eval(topic, facts, logs):
+        called.append(topic)
+        return {"should_send": False, "message_to_send": ""}
+
+    monkeypatch.setattr(scheduler, "evaluate_proactive_checkin", fake_eval)
+    monkeypatch.setattr(scheduler, "get_today_chat_logs", lambda date_str: today_logs)
+    monkeypatch.setattr(scheduler, "telegram_app", SimpleNamespace(bot=AsyncMock()))
+    monkeypatch.setattr(scheduler, "target_chat_id", 999)
+    await scheduler.run_proactive_checkin_job(topic)
+    return called
+
+
+async def test_silent_day_skips_lunch_checkin_without_llm_call(monkeypatch):
+    bot_only = [{"timestamp": "2026-12-06 09:00:06", "sender": "bot", "message_text": "일요일 아침입니다."}]
+    assert await _run_checkin_with_today_logs(monkeypatch, "낮 대화 이어가기", bot_only) == []
+
+
+async def test_lunch_checkin_runs_once_user_has_spoken(monkeypatch):
+    logs = [{"timestamp": "2026-12-07 11:02:44", "sender": "user", "message_text": "오랜만에 출근이다."}]
+    assert await _run_checkin_with_today_logs(monkeypatch, "낮 대화 이어가기", logs) == ["낮 대화 이어가기"]
+
+
+async def test_morning_and_night_checkins_run_even_on_silent_day(monkeypatch):
+    assert await _run_checkin_with_today_logs(monkeypatch, "아침 브리핑", []) == ["아침 브리핑"]
+    assert await _run_checkin_with_today_logs(monkeypatch, "내일 준비", []) == ["내일 준비"]
+
+
+def test_only_midday_checkins_skip_when_silent():
+    from app.config import CHECKIN_SCHEDULES
+    skipping = {s["name"] for s in CHECKIN_SCHEDULES if s.get("skip_if_silent")}
+    assert skipping == {"lunch_checkin", "evening_checkin"}
