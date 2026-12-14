@@ -67,12 +67,14 @@ PROMPTS_DIR = Path(__file__).resolve().parent / "prompts"
 # 들어왔고, 09:00·12:30·20:30 체크인은 거의 답을 못 받으면서 서로 비슷한 말을
 # 반복했다(12/4엔 네 번 다 "연차 마지막 날 ~이네요"로 시작). 그래서:
 # - 아침은 묻는 대신 알려주는 브리핑,
-# - 점심·저녁은 오늘 사용자가 한 마디도 안 했으면 LLM 호출 없이 건너뛰고(skip_if_silent),
+# - 점심·저녁은 오늘 사용자가 한 마디도 안 했어도 보낸다. 12/7~12/11엔 그런 날 LLM 호출 없이
+#   건너뛰었는데, 사용자는 "답이 없어도 알아서 보내던" 체크인이 사라진 걸 아쉬워했다 —
+#   대신 같은 소재를 되풀이하지 않는 건 프롬프트가 맡는다,
 # - 밤은 "기분이 어땠냐" 대신 내일을 준비하는 질문 — 9일간 감정 질문 응답이 0건이었다.
 CHECKIN_SCHEDULES = [
     {"name": "morning_checkin", "hour": 9, "minute": 0, "topic": "아침 브리핑"},
-    {"name": "lunch_checkin", "hour": 12, "minute": 30, "topic": "낮 대화 이어가기", "skip_if_silent": True},
-    {"name": "evening_checkin", "hour": 20, "minute": 30, "topic": "저녁 대화 이어가기", "skip_if_silent": True},
+    {"name": "lunch_checkin", "hour": 12, "minute": 30, "topic": "낮 대화 이어가기"},
+    {"name": "evening_checkin", "hour": 20, "minute": 30, "topic": "저녁 대화 이어가기"},
     {"name": "night_checkin", "hour": 22, "minute": 30, "topic": "내일 준비"},
 ]
 
